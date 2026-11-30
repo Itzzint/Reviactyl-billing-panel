@@ -1,0 +1,15 @@
+{
+  "name": "reviactyl-billing",
+  "version": "2.0.0",
+  "description": "Billing panel for Reviactyl: plans, purchases, prorated changes, invoices, and Pterodactyl provisioning.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/server.js",
+    "renew": "node --disable-warning=ExperimentalWarning scripts/renew.js",
+    "test": "node --disable-warning=ExperimentalWarning --test test/billing.test.js test/api.test.js test/coupons.test.js test/security.test.js"
+  }
+}

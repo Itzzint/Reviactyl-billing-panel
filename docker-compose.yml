@@ -1,0 +1,21 @@
+services:
+  billing:
+    build: .
+    restart: unless-stopped
+    # Only this machine can reach the app. Put an HTTPS reverse proxy in front of it (see setup.md).
+    ports:
+      - "127.0.0.1:3000:3000"
+    env_file:
+      - .env
+    volumes:
+      - billing-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  billing-data:
