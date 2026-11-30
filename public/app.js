@@ -270,51 +270,106 @@ function registerView() {
     </main>`;
 }
 
-/** Front page: what this service is, how it works, and where to go next. */
-function infoView() {
-  const signedIn = state.signedIn;
-  const start = signedIn
-    ? '<a class="btn primary" href="account.html">Go to my billing</a>'
-    : '<a class="btn primary" href="login.html?next=account.html">Create an account</a>';
+/** Top navigation for the public pages. */
+function siteNav(active) {
+  const account = state.signedIn
+    ? '<a class="btn small ghost" href="account.html">My billing</a>'
+    : '<a class="btn small primary" href="login.html">Sign in</a>';
   return `
-    <header class="topbar">
-      <div>
-        <div class="crumbs">Reviactyl</div>
-        <h1>Game server billing</h1>
+    <nav class="site-nav">
+      <div class="site-nav-inner">
+        <a class="logo" href="index.html"><span class="logo-mark">R</span>Reviactyl</a>
+        <div class="site-links">
+          <a href="plans.html" class="${active === 'plans' ? 'active' : ''}">Plans</a>
+          <a href="index.html#how" class="hide-mobile ${active === 'home' ? 'active' : ''}">How it works</a>
+          ${account}
+        </div>
       </div>
-      <div class="topbar-right">
-        <a class="btn ghost" href="plans.html">Plans</a>
-        ${signedIn ? '<a class="btn ghost" href="account.html">My billing</a>' : '<a class="btn ghost" href="login.html">Sign in</a>'}
-      </div>
-    </header>
-    <main class="grid">
-      <section class="card span-2">
-        <h2>Your game server, billed simply</h2>
-        <p class="muted">Pick a plan and pay. Your server is created on the panel automatically with the plan's memory, disk and CPU, and renews on its own.</p>
-        <div class="actions">${start}<a class="btn" href="plans.html">See plans</a></div>
-      </section>
-      <section class="card">
-        <h3>How it works</h3>
-        <ol>
-          <li>Choose a plan and a billing cycle: weekly, monthly or yearly. Longer cycles are usually cheaper per month.</li>
-          <li>Pick a location, or let us choose one with room for your plan. Add a coupon code if you have one.</li>
-          <li>Pay the invoice. Your server is created once the payment has been confirmed.</li>
-          <li>Your plan renews automatically. A renewal that is not paid in time suspends the server until it is.</li>
-        </ol>
-      </section>
-      <section class="card">
-        <h3>Good to know</h3>
-        <ul>
-          <li>Payments are confirmed by the team once received, so an invoice may take a little time to clear.</li>
-          <li>Credit from credit codes is applied to your next invoices automatically.</li>
-          <li>You can change plans at any time. Upgrades are prorated; downgrades take effect at the end of the period.</li>
-          <li>Cancelling keeps your plan running until the end of the period you have paid for.</li>
-        </ul>
-      </section>
-    </main>`;
+    </nav>`;
 }
 
-/** Plans page: prices by cycle, features, and how to buy. */
+const SITE_FOOTER = '<footer class="site-footer">Reviactyl billing · Game server hosting</footer>';
+
+/** Front page: what the service is, how it works, and where to start. */
+function infoView() {
+  const start = state.signedIn
+    ? '<a class="btn primary large" href="account.html">Go to my billing</a>'
+    : '<a class="btn primary large" href="login.html?next=account.html">Create an account</a>';
+  return `
+    ${siteNav('home')}
+    <header class="hero">
+      <span class="eyebrow">Game server hosting · billed simply</span>
+      <h1>Your game server,<br><span class="accent">billed without the fuss</span></h1>
+      <p class="hero-lead">Pick a plan and pay. Your server is created on the panel automatically with the plan's memory, disk and CPU, and renews on its own.</p>
+      <div class="hero-actions">${start}<a class="btn large" href="plans.html">See plans</a></div>
+      <div class="hero-points">
+        <span>Weekly, monthly or yearly billing</span>
+        <span>Automatic renewals</span>
+        <span>Discount and top-up codes</span>
+        <span>Pick a location, or let us choose</span>
+      </div>
+    </header>
+
+    <section class="section" id="how">
+      <div class="section-eyebrow">How it works</div>
+      <h2 class="section-title">From sign-up to a running server</h2>
+      <p class="section-lead">Four steps, and nothing to set up on your side.</p>
+      <div class="steps">
+        <div class="step">
+          <div class="step-num">1</div>
+          <h3>Choose a plan</h3>
+          <p>Pick a plan and a billing cycle: weekly, monthly or yearly. Longer cycles are usually cheaper per month.</p>
+        </div>
+        <div class="step">
+          <div class="step-num">2</div>
+          <h3>Pick a location</h3>
+          <p>Choose a location with room for your plan, or let us pick one for you. Add a coupon code if you have one.</p>
+        </div>
+        <div class="step">
+          <div class="step-num">3</div>
+          <h3>Pay the invoice</h3>
+          <p>Invoices are paid from your account balance. Top it up with a credit code, and your server is created straight away.</p>
+        </div>
+        <div class="step">
+          <div class="step-num">4</div>
+          <h3>Play</h3>
+          <p>Your plan renews automatically. A renewal that is not paid in time suspends the server until it is.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-eyebrow">Good to know</div>
+      <h2 class="section-title">Clear rules, no surprises</h2>
+      <div class="steps">
+        <div class="step">
+          <h3>Changing plans</h3>
+          <p>Upgrades are prorated and apply once paid. Downgrades take effect at the end of the period you have paid for.</p>
+        </div>
+        <div class="step">
+          <h3>Credit</h3>
+          <p>Credit from top-up codes is applied to your invoices automatically, including invoices that are already waiting.</p>
+        </div>
+        <div class="step">
+          <h3>Cancelling</h3>
+          <p>Cancelling keeps your plan running until the end of the period you have paid for. Your files stay on the server.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" style="padding-top:0">
+      <div class="cta-band">
+        <div>
+          <h2>Ready to start?</h2>
+          <p class="muted">Create an account in a minute and buy your first plan.</p>
+        </div>
+        ${start}
+      </div>
+    </section>
+    ${SITE_FOOTER}`;
+}
+
+/** Plans page: prices by billing cycle, features, and how to buy. */
 function plansPageView() {
   const signedIn = state.signedIn;
   const cycle = state.cycle;
@@ -328,39 +383,32 @@ function plansPageView() {
         ? `<a class="btn primary block" href="account.html">Buy in my account</a>`
         : `<a class="btn primary block" href="login.html?next=account.html">Sign in to buy</a>`;
       return `
-        <article class="card plan ${plan.purchasable ? '' : 'on-hold'}">
+        <article class="plan ${plan.purchasable ? '' : 'on-hold'}">
           <div class="plan-head"><h3>${esc(plan.name)}</h3>${badge}</div>
           <div class="price">${price == null ? '<span class="muted">Not offered</span>' : `${money(price)}<span class="muted"> / ${CYCLE_SHORT[cycle]}</span>`}</div>
-          <p class="muted small">${(plan.memoryMb / 1024).toFixed(1)} GB memory · ${(plan.diskMb / 1024).toFixed(1)} GB disk · ${plan.cpuPct}% CPU</p>
+          <p class="plan-spec">${(plan.memoryMb / 1024).toFixed(1)} GB memory · ${(plan.diskMb / 1024).toFixed(1)} GB disk · ${plan.cpuPct}% CPU</p>
           <ul>${plan.features.map((f) => `<li>${esc(f)}</li>`).join('')}</ul>
           ${price == null || !plan.purchasable ? '' : buy}
         </article>`;
     })
     .join('');
+  const labels = { weekly: 'Weekly', monthly: 'Monthly', yearly: 'Yearly · save 20%' };
   const toggle = ['weekly', 'monthly', 'yearly']
-    .map((c) => {
-      const labels = { weekly: 'Weekly', monthly: 'Monthly', yearly: 'Yearly · save 20%' };
-      return `<button class="seg ${cycle === c ? 'on' : ''}" data-action="cycle" data-cycle="${c}">${labels[c]}</button>`;
-    })
+    .map((c) => `<button class="seg ${cycle === c ? 'on' : ''}" data-action="cycle" data-cycle="${c}">${labels[c]}</button>`)
     .join('');
 
   return `
-    <header class="topbar">
-      <div>
-        <div class="crumbs">Reviactyl</div>
-        <h1>Plans</h1>
-      </div>
-      <div class="topbar-right">
-        ${signedIn ? '<a class="btn ghost" href="account.html">My billing</a>' : '<a class="btn ghost" href="login.html">Sign in</a>'}
-      </div>
+    ${siteNav('plans')}
+    <header class="hero" style="padding-bottom:20px">
+      <span class="eyebrow">Plans</span>
+      <h1 style="margin-top:18px">Pick the server that fits</h1>
+      <p class="hero-lead">Prices are per billing period. Your server is created on the panel as soon as payment is received.</p>
+      <div class="seg-group" style="margin-top:28px">${toggle}</div>
     </header>
-    <main class="grid">
-      <section class="card span-2">
-        <p class="muted">Pick a plan and your game server is created on the panel as soon as payment is received.</p>
-        <div class="seg-group">${toggle}</div>
-      </section>
-      <div class="plans span-2">${cards || '<p class="muted">No plans are offered yet.</p>'}</div>
-    </main>`;
+    <section class="section" style="padding-top:12px">
+      <div class="plans">${cards || '<p class="muted center">No plans are offered yet.</p>'}</div>
+    </section>
+    ${SITE_FOOTER}`;
 }
 
 function dashboardView() {
