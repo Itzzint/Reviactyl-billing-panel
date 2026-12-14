@@ -29,6 +29,7 @@ const state = {
   nodes: [],
   nodesError: null,
   nodesLoading: false,
+  accountSection: 'overview', // 'overview' | 'plans' | 'invoices'
   selectedNodeId: null,
   coupon: '', // the code the customer is checking or buying with
   couponPreviews: {}, // 'planId:cycle' -> preview or { error }
@@ -125,6 +126,7 @@ async function loadPanel() {
     if (PAGE === 'admin' && !isStaff(me.user)) return goTo('account');
     Object.assign(state, {
       view: 'dashboard',
+      accountSection: ['plans', 'invoices'].includes(location.pathname.split('/')[2]) ? location.pathname.split('/')[2] : 'overview',
       signedIn: true,
       user: me.user,
       plans: plans.plans,
@@ -271,6 +273,13 @@ function render() {
   else if (state.view === 'login-code') app.innerHTML = loginCodeView();
   else if (state.view === 'register') app.innerHTML = registerView();
   else app.innerHTML = dashboardView();
+  if (PAGE === 'account' && location.hash.length > 1) {
+    try {
+      document.querySelector(location.hash)?.scrollIntoView();
+    } catch {
+      // A hash that is not a plain id is ignored.
+    }
+  }
 }
 
 function setupView() {
@@ -519,10 +528,10 @@ function dashboardView() {
       : `<div class="side-title">Administration</div><nav class="side-nav" aria-label="Admin sections">${adminNavItems()}</nav>`
     : `<div class="side-title">My billing</div>
        <nav class="side-nav" aria-label="Account">
-         <a href="#top">Overview</a>
-         <a href="plans">Plans</a>
-         <a href="#invoices">Invoices</a>
-         <a href="#security">Security</a>
+         <a href="/account" ${state.accountSection === 'overview' ? 'aria-current="page"' : ''}>Overview</a>
+         <a href="/account/plans" ${state.accountSection === 'plans' ? 'aria-current="page"' : ''}>Plans</a>
+         <a href="/account/invoices" ${state.accountSection === 'invoices' ? 'aria-current="page"' : ''}>Invoices</a>
+         <a href="/account#security">Security</a>
          ${isStaff(state.user) ? '<a href="admin">Administration</a>' : ''}
        </nav>`;
 
@@ -575,7 +584,7 @@ function statsRowView() {
     <div id="top" class="stats span-2">
       ${tile('wallet', 'Balance', money(state.user.balanceCents ?? 0), ['#wallet', 'Top up or redeem a code'])}
       ${tile('server', 'Service', esc(serviceText), ['#top', 'Show service'])}
-      ${tile('invoice', 'Unpaid invoices', `${unpaid.length} · ${money(unpaidTotal)}`, ['#invoices', 'Show invoices'])}
+      ${tile('invoice', 'Unpaid invoices', `${unpaid.length} · ${money(unpaidTotal)}`, ['/account/invoices', 'Show invoices'])}
       ${tile('shield', 'Two-factor sign-in', state.user.totpEnabled ? 'On' : 'Off', ['#security', 'Manage'])}
     </div>`;
 }
@@ -599,7 +608,7 @@ function activityView() {
     <section class="card span-2">
       <div class="section-head">
         <h2>Latest activity</h2>
-        <a class="small" href="#invoices">Show all invoices</a>
+        <a class="small" href="/account/invoices">Show all invoices</a>
       </div>
       ${
         rows
@@ -613,14 +622,31 @@ function activityView() {
 }
 
 function customerView() {
+  if (state.accountSection === 'plans') return customerPlansView();
+  if (state.accountSection === 'invoices') return customerInvoicesView();
+  return customerOverviewView();
+}
+
+/** Overview: balance, service, unpaid invoices, latest activity and two-factor. */
+function customerOverviewView() {
   return `
     ${statsRowView()}
     ${subscriptionCardView()}
     ${invoiceBannerView()}
     ${walletView()}
     ${activityView()}
-    ${plansView()}
-    <section class="card span-2" id="security">${securityView()}</section>
+    <section class="card span-2" id="security">${securityView()}</section>`;
+}
+
+/** Plans, with buying on the same page. */
+function customerPlansView() {
+  return plansView();
+}
+
+/** Every invoice, with print links. */
+function customerInvoicesView() {
+  return `
+    ${invoiceBannerView()}
     <section class="card span-2" id="invoices">${invoicesView()}</section>`;
 }
 
@@ -678,7 +704,7 @@ function securityView() {
 function subscriptionCardView() {
   const sub = state.subscription;
   if (!sub || sub.status === 'cancelled') {
-    return `<section class="card span-2"><h2>No active plan</h2><p class="muted">Choose a plan below. Your server is created on the panel as soon as your first payment is received.</p></section>`;
+    return `<section class="card span-2"><h2>No active plan</h2><p class="muted">Choose a plan on the Plans page. Your server is created on the panel as soon as your first payment is received.</p></section>`;
   }
 
   const statusText = {

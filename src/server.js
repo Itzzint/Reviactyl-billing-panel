@@ -601,6 +601,8 @@ export function createApp({
     }
     if (relative.includes('\0')) throw new BillingError(404, 'Not found');
     if (CLEAN_PAGES.has(relative)) relative += '.html';
+    // Account sub-pages are the same page; the app picks the section from the address.
+    if (/^account\/(plans|invoices)$/.test(relative)) relative = 'account.html';
     const file = resolve(PUBLIC_DIR, relative);
     if (!file.startsWith(PUBLIC_DIR + sep)) throw new BillingError(404, 'Not found');
     try {
