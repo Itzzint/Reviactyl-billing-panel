@@ -44,6 +44,7 @@ export class PterodactylClient {
         'Content-Type': 'application/json',
       },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
     });
     if (res.status === 204) return null;
     const data = await res.json().catch(() => ({}));

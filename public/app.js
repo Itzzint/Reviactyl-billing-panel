@@ -28,6 +28,7 @@ const state = {
   tempPassword: null,
   nodes: [],
   nodesError: null,
+  nodesLoading: false,
   selectedNodeId: null,
   coupon: '', // the code the customer is checking or buying with
   couponPreviews: {}, // 'planId:cycle' -> preview or { error }
@@ -131,15 +132,9 @@ async function loadPanel() {
       subscription: sub.subscription,
       invoices: invoices.invoices,
     });
-    try {
-      state.nodes = (await api('GET', '/api/nodes')).nodes;
-      state.nodesError = null;
-      const usable = state.nodes.some((n) => n.id === state.selectedNodeId && n.available);
-      if (!usable && state.selectedNodeId !== 'random') state.selectedNodeId = 'random';
-    } catch (err) {
-      state.nodes = [];
-      state.nodesError = err.message;
-    }
+    // A large panel can take a while to list its locations, so the page does not wait for them.
+    state.nodesLoading = true;
+    loadNodes();
     if (isStaff(state.user) && !state.user.twoFactorRequired) {
       const fromHash = location.hash.slice(1);
       if (ADMIN_SECTIONS.some(([key]) => key === fromHash)) state.adminSection = fromHash;
@@ -480,33 +475,143 @@ function twoFactorGateView() {
     <section class="card span-2">${securityView()}</section>`;
 }
 
+const ICONS = {
+  wallet: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M16 12.5h2"/><path d="M3 9.5h18"/></svg>',
+  server: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>',
+  invoice: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h9l3 3v15H6z"/><path d="M9 11h6M9 15h6"/></svg>',
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/></svg>',
+};
+
+/** Sidebar links for the admin area. Used inside the shell; the body is rendered by adminView(). */
+function adminNavItems() {
+  const section = state.adminSection;
+  const badges = {
+    overview: state.report?.provisioningFailures.length ?? 0,
+    invoices: state.adminInvoices.length,
+  };
+  return ADMIN_SECTIONS.map(([key, label]) => {
+    const count = badges[key] ?? 0;
+    return `<button type="button" data-action="admin-section" data-section="${key}" ${key === section ? 'aria-current="page"' : ''}>
+        <span>${esc(label)}</span>${count ? `<span class="count">${count}</span>` : ''}
+      </button>`;
+  }).join('');
+}
+
 function dashboardView() {
   const admin = isStaff(state.user);
+  const gated = admin && (state.user.twoFactorRequired || state.newRecoveryCodes);
+  const hour = new Date().getHours();
+  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+  const name = esc(state.user.name || state.user.email);
+
+  const nav = admin
+    ? gated
+      ? ''
+      : `<div class="side-title">Administration</div><nav class="side-nav" aria-label="Admin sections">${adminNavItems()}</nav>`
+    : `<div class="side-title">My billing</div>
+       <nav class="side-nav" aria-label="Account">
+         <a href="#top">Overview</a>
+         <a href="plans.html">Plans</a>
+         <a href="#invoices">Invoices</a>
+         <a href="#security">Security</a>
+       </nav>`;
+
   return `
-    <header class="topbar">
+    <div class="shell">
+      <aside class="sidebar">
+        <a class="brand" href="${admin ? 'admin.html' : 'account.html'}">Reviactyl</a>
+        ${nav}
+        <div class="side-foot">
+          <span class="who">${esc(state.user.email)}${admin ? (state.user.isAdmin ? ' · admin' : ' · support') : ''}</span>
+          <button class="btn ghost small" data-action="signout">Sign out</button>
+        </div>
+      </aside>
+      <div class="content">
+        <header class="content-head">
+          <div>
+            <div class="crumbs">${admin ? 'Reviactyl' : 'Billing'}</div>
+            <h1>${admin ? 'Administration' : `${greeting}, ${name}`}</h1>
+          </div>
+          <div class="topbar-right">
+            ${admin ? '<a class="btn ghost" href="plans.html">Public plans</a>' : '<a class="btn primary" href="plans.html">Order new product</a>'}
+          </div>
+        </header>
+        <main class="content-body">
+          ${admin ? (gated ? twoFactorGateView() : adminView()) : customerView()}
+        </main>
+      </div>
+    </div>`;
+}
+
+/** Four tiles on the customer overview: balance, service, unpaid invoices and two-factor. */
+function statsRowView() {
+  const sub = state.subscription;
+  const serviceText =
+    !sub || sub.status === 'cancelled'
+      ? 'No service'
+      : ({ pending_payment: 'Awaiting payment', active: 'Active', past_due: 'Payment overdue' }[sub.status] ?? sub.status);
+  const unpaid = state.invoices.filter((i) => i.status === 'open');
+  const unpaidTotal = unpaid.reduce((sum, i) => sum + (i.amountCents ?? 0), 0);
+  const tile = (icon, label, value, link) => `
+    <div class="card stat-tile">
+      <span class="stat-icon">${ICONS[icon]}</span>
       <div>
-        <div class="crumbs">Reviactyl / Billing</div>
-        <h1>${admin ? 'Plan administration' : 'Billing'}</h1>
+        <div class="label">${label}</div>
+        <div class="value">${value}</div>
+        ${link ? `<a class="small" href="${link[0]}">${link[1]}</a>` : ''}
       </div>
-      <div class="topbar-right">
-        <span class="muted">${esc(state.user.email)}${admin ? (state.user.isAdmin ? ' · admin' : ' · support') : ''}</span>
-        <a class="btn ghost" href="plans.html">Plans</a>
-        <button class="btn ghost" data-action="signout">Sign out</button>
+    </div>`;
+  return `
+    <div id="top" class="stats span-2">
+      ${tile('wallet', 'Balance', money(state.user.balanceCents ?? 0), ['#wallet', 'Top up or redeem a code'])}
+      ${tile('server', 'Service', esc(serviceText), ['#top', 'Show service'])}
+      ${tile('invoice', 'Unpaid invoices', `${unpaid.length} · ${money(unpaidTotal)}`, ['#invoices', 'Show invoices'])}
+      ${tile('shield', 'Two-factor sign-in', state.user.totpEnabled ? 'On' : 'Off', ['#security', 'Manage'])}
+    </div>`;
+}
+
+/** The latest invoices, as a compact activity table. */
+function activityView() {
+  const rows = state.invoices
+    .slice(0, 6)
+    .map(
+      (i) => `
+      <tr>
+        <td>${shortDate(i.issuedAt)}</td>
+        <td>${esc(i.number)}</td>
+        <td>${esc(i.description)}</td>
+        <td>${money(i.amountCents)}</td>
+        <td><span class="badge ${{ paid: 'ok', open: 'warn', void: 'muted' }[i.status]}">${esc(i.status)}</span></td>
+      </tr>`
+    )
+    .join('');
+  return `
+    <section class="card span-2">
+      <div class="section-head">
+        <h2>Latest activity</h2>
+        <a class="small" href="#invoices">Show all invoices</a>
       </div>
-    </header>
-    <main class="grid">
-      ${admin ? (state.user.twoFactorRequired || state.newRecoveryCodes ? twoFactorGateView() : adminView()) : customerView()}
-    </main>`;
+      ${
+        rows
+          ? `<div style="overflow-x:auto"><table class="activity-table">
+              <thead><tr><th>Date</th><th>Invoice</th><th>Description</th><th>Amount</th><th>Status</th></tr></thead>
+              <tbody>${rows}</tbody>
+            </table></div>`
+          : '<p class="muted">No activity yet.</p>'
+      }
+    </section>`;
 }
 
 function customerView() {
   return `
+    ${statsRowView()}
     ${subscriptionCardView()}
     ${invoiceBannerView()}
     ${walletView()}
+    ${activityView()}
     ${plansView()}
-    <section class="card span-2">${securityView()}</section>
-    <section class="card span-2">${invoicesView()}</section>`;
+    <section class="card span-2" id="security">${securityView()}</section>
+    <section class="card span-2" id="invoices">${invoicesView()}</section>`;
 }
 
 /** Two-factor sign-in: turn on with an authenticator app, recovery codes, turn off. */
@@ -780,16 +885,6 @@ const ADMIN_SECTIONS = [
 function adminView() {
   const readOnly = !canEdit();
   const section = state.adminSection;
-  const badges = {
-    overview: state.report?.provisioningFailures.length ?? 0,
-    invoices: state.adminInvoices.length,
-  };
-  const nav = ADMIN_SECTIONS.map(([key, label]) => {
-    const count = badges[key] ?? 0;
-    return `<button type="button" data-action="admin-section" data-section="${key}" ${key === section ? 'aria-current="page"' : ''}>
-        <span>${esc(label)}</span>${count ? `<span class="count">${count}</span>` : ''}
-      </button>`;
-  }).join('');
 
   const body = {
     overview: () => overviewView(),
@@ -816,12 +911,7 @@ function adminView() {
     settings: () => settingsView(),
   }[section]();
 
-  return `
-    ${readOnly ? readOnlyBannerView() : ''}
-    <div class="admin-layout span-2">
-      <nav class="admin-nav" aria-label="Admin sections">${nav}</nav>
-      <div class="admin-main">${body}</div>
-    </div>`;
+  return `${readOnly ? readOnlyBannerView() : ''}<div class="admin-main span-2">${body}</div>`;
 }
 
 function readOnlyBannerView() {
@@ -1225,6 +1315,37 @@ function nodeChoiceFor(planId) {
   return plan?.placement === 'customer' ? state.selectedNodeId : undefined;
 }
 
+/** Fetches the location list and then refreshes only the location dropdown, so typed input is kept. */
+async function loadNodes() {
+  try {
+    state.nodes = (await api('GET', '/api/nodes')).nodes;
+    state.nodesError = null;
+    const usable = state.nodes.some((n) => n.id === state.selectedNodeId && n.available);
+    if (!usable && state.selectedNodeId !== 'random') state.selectedNodeId = 'random';
+  } catch (err) {
+    state.nodes = [];
+    state.nodesError = err.message;
+  } finally {
+    state.nodesLoading = false;
+    refreshLocationPicker();
+  }
+}
+
+function refreshLocationPicker() {
+  const select = document.querySelector('select[data-role=location]');
+  if (!select) return;
+  const keep = select.value;
+  const fresh = document.createElement('template');
+  fresh.innerHTML = locationPickerView();
+  const next = fresh.content.querySelector('select');
+  if (next) {
+    select.innerHTML = next.innerHTML;
+    if ([...select.options].some((o) => o.value === keep)) select.value = keep;
+  } else {
+    select.closest('label.location-pick').replaceWith(fresh.content);
+  }
+}
+
 /** Location dropdown for customers. Random is the default; unavailable nodes are shown but cannot be picked. */
 function locationPickerView() {
   if (state.nodesError) {
@@ -1274,6 +1395,7 @@ function placementOptions(plan) {
     `<option value="customer" ${current === 'customer' ? 'selected' : ''}>Customer can select</option>`,
     `<option value="random" ${current === 'random' ? 'selected' : ''}>Random</option>`,
   ];
+  if (state.nodesLoading) options.push('<option disabled>Loading locations…</option>');
   for (const n of state.nodes) {
     const disabled = !n.available && String(n.id) !== current;
     const note = n.available ? '' : ` (unavailable: ${esc(n.unavailableReason.toLowerCase())})`;
@@ -1344,7 +1466,7 @@ function couponStatus(c) {
 function walletView() {
   const balance = state.user.balanceCents ?? 0;
   return `
-    <section class="card span-2" style="display:flex;justify-content:space-between;gap:24px;flex-wrap:wrap;align-items:flex-end">
+    <section id="wallet" class="card span-2" style="display:flex;justify-content:space-between;gap:24px;flex-wrap:wrap;align-items:flex-end">
       <div>
         <div class="label">Account balance</div>
         <div class="plan-title"><span class="plan-name">${money(balance)}</span></div>

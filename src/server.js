@@ -283,7 +283,29 @@ export function createApp({
   }, { auth: false });
 
   // --- Nodes (where servers can be placed) -----------------------------
-  add('GET', '/api/nodes', async () => ({ body: { nodes: await service.listNodes(ptero) } }));
+  // Listing locations reads every allocation on the panel, which is slow. Pages share one copy for a minute.
+  // Purchases do not use this copy: they check the chosen node on the panel at the time of purchase.
+  const NODES_TTL_MS = 60 * 1000;
+  let nodesCache = null;
+  let nodesCachedAt = 0;
+  let nodesLoading = null;
+  const cachedNodes = () => {
+    if (nodesCache && Date.now() - nodesCachedAt < NODES_TTL_MS) return Promise.resolve(nodesCache);
+    if (!nodesLoading) {
+      nodesLoading = service
+        .listNodes(ptero)
+        .then((nodes) => {
+          nodesCache = nodes;
+          nodesCachedAt = Date.now();
+          return nodes;
+        })
+        .finally(() => {
+          nodesLoading = null;
+        });
+    }
+    return nodesLoading;
+  };
+  add('GET', '/api/nodes', async () => ({ body: { nodes: await cachedNodes() } }));
 
   // --- Subscription ----------------------------------------------------
   add('GET', '/api/subscription', async ({ user }) => {
