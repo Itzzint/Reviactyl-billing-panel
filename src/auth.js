@@ -1,5 +1,7 @@
-import { scryptSync, randomBytes, timingSafeEqual } from 'node:crypto';
+import { scryptSync, randomBytes, timingSafeEqual, createHash } from 'node:crypto';
 import { transaction } from './db.js';
+import * as totp from './totp.js';
+import { openSecret, sealSecret } from './secrets.js';
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const MIN_PASSWORD_LENGTH = 10;
@@ -34,7 +36,46 @@ function toPublicUser(row) {
     email: row.email,
     name: row.name,
     isAdmin: Boolean(row.is_admin),
+    isSupport: row.staff_role === 'support',
+    totpEnabled: Boolean(row.totp_enabled),
   };
+}
+
+const sha256 = (text) => createHash('sha256').update(String(text)).digest('hex');
+/** How long a password check stays valid while the second factor is entered, and how many tries it gets. */
+const CHALLENGE_MS = 5 * 60 * 1000;
+const CHALLENGE_ATTEMPTS = 5;
+
+function rowById(db, userId) {
+  return db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+}
+
+function replaceRecoveryCodes(db, userId, codes) {
+  db.prepare('DELETE FROM totp_recovery WHERE user_id = ?').run(userId);
+  const insert = db.prepare('INSERT INTO totp_recovery (user_id, code_hash) VALUES (?, ?)');
+  for (const code of codes) insert.run(userId, totp.hashRecoveryCode(code));
+}
+
+/**
+ * Checks a 6-digit code from the authenticator app, or an unused recovery code. A correct recovery
+ * code is used up. Returns 'totp', 'recovery' or null.
+ */
+function checkSecondFactor(db, row, code, now) {
+  if (row.totp_enabled && row.totp_secret) {
+    const step = totp.matchStep(openSecret(db, row.totp_secret), code, { now, lastStep: row.totp_last_step });
+    if (step !== null) {
+      db.prepare('UPDATE users SET totp_last_step = ? WHERE id = ?').run(step, row.id);
+      return 'totp';
+    }
+  }
+  const recovery = db
+    .prepare('SELECT id FROM totp_recovery WHERE user_id = ? AND code_hash = ? AND used_at IS NULL')
+    .get(row.id, totp.hashRecoveryCode(code));
+  if (recovery) {
+    db.prepare('UPDATE totp_recovery SET used_at = ? WHERE id = ?').run(now, recovery.id);
+    return 'recovery';
+  }
+  return null;
 }
 
 function validateCredentials({ email, name, password }) {
@@ -81,6 +122,23 @@ export function setupAdmin(db, { email, name, password }, now = Date.now()) {
 }
 
 /** Customer self-registration. */
+/** Creates an account for staff, without signing it in. role is 'admin' or 'support'. */
+export function createStaffAccount(db, { email, name, password }, { role, now = Date.now() } = {}) {
+  const clean = validateCredentials({ email, name, password });
+  return transaction(db, () => {
+    if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(clean.email)) {
+      throw new AuthError(409, 'An account with this email already exists');
+    }
+    const id = Number(
+      db
+        .prepare('INSERT INTO users (email, name, password_hash, is_admin, staff_role, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(clean.email, clean.name, hashPassword(password), role === 'admin' ? 1 : 0, role === 'support' ? 'support' : null, now)
+        .lastInsertRowid
+    );
+    return toPublicUser(db.prepare('SELECT * FROM users WHERE id = ?').get(id));
+  });
+}
+
 export function register(db, { email, name, password }, now = Date.now()) {
   const clean = validateCredentials({ email, name, password });
   return transaction(db, () => {
@@ -106,7 +164,94 @@ export function login(db, email, password, now = Date.now()) {
   const candidate = String(password ?? '').slice(0, MAX_PASSWORD_LENGTH + 1);
   const ok = verifyPassword(candidate, row?.password_hash ?? 'scrypt$00$00');
   if (!row || !ok) return null;
+  // With two-factor sign-in on, the password is only the first step: no session until the code is right.
+  if (row.totp_enabled) return { challenge: createChallenge(db, row.id, now), user: toPublicUser(row) };
   return { token: startSession(db, row.id, now), user: toPublicUser(row) };
+}
+
+function createChallenge(db, userId, now) {
+  db.prepare('DELETE FROM login_challenges WHERE expires_at <= ?').run(now);
+  const token = randomBytes(32).toString('base64url');
+  db.prepare('INSERT INTO login_challenges (token_hash, user_id, expires_at) VALUES (?, ?, ?)').run(
+    sha256(token),
+    userId,
+    now + CHALLENGE_MS
+  );
+  return token;
+}
+
+/** Second step of sign-in: the challenge from the password check, plus a code. Returns a session or null. */
+export function completeLogin(db, challenge, code, now = Date.now()) {
+  const tokenHash = sha256(challenge ?? '');
+  const pending = db.prepare('SELECT * FROM login_challenges WHERE token_hash = ? AND expires_at > ?').get(tokenHash, now);
+  if (!pending) return null;
+  if (pending.attempts >= CHALLENGE_ATTEMPTS) {
+    db.prepare('DELETE FROM login_challenges WHERE token_hash = ?').run(tokenHash);
+    return null;
+  }
+  const row = rowById(db, pending.user_id);
+  if (!row || checkSecondFactor(db, row, code, now) === null) {
+    db.prepare('UPDATE login_challenges SET attempts = attempts + 1 WHERE token_hash = ?').run(tokenHash);
+    return null;
+  }
+  db.prepare('DELETE FROM login_challenges WHERE token_hash = ?').run(tokenHash);
+  return { token: startSession(db, row.id, now), user: toPublicUser(row) };
+}
+
+/** Step 1 of turning on two-factor sign-in: a new secret, not active until a code confirms it. */
+export function startTwoFactorSetup(db, userId) {
+  const row = rowById(db, userId);
+  if (!row) throw new AuthError(404, 'No such account');
+  if (row.totp_enabled) throw new AuthError(409, 'Two-factor sign-in is already on');
+  const secret = totp.newSecret();
+  db.prepare('UPDATE users SET totp_secret = ?, totp_last_step = -1 WHERE id = ?').run(sealSecret(db, secret), userId);
+  return secret;
+}
+
+/** Step 2: the app's code proves it has the secret. Returns the recovery codes, shown once. */
+export function enableTwoFactor(db, userId, code, now = Date.now()) {
+  const row = rowById(db, userId);
+  if (!row) throw new AuthError(404, 'No such account');
+  if (row.totp_enabled) throw new AuthError(409, 'Two-factor sign-in is already on');
+  if (!row.totp_secret) throw new AuthError(409, 'Start the set-up first');
+  const step = totp.matchStep(openSecret(db, row.totp_secret), code, { now });
+  if (step === null) throw new AuthError(400, 'That code is not right. Check the time on your phone and try again.');
+  const codes = totp.newRecoveryCodes();
+  transaction(db, () => {
+    db.prepare('UPDATE users SET totp_enabled = 1, totp_last_step = ? WHERE id = ?').run(step, userId);
+    replaceRecoveryCodes(db, userId, codes);
+  });
+  return codes;
+}
+
+/** Turning off, or making new recovery codes, needs the password and a current code. */
+function assertPasswordAndCode(db, userId, password, code, now) {
+  const row = rowById(db, userId);
+  if (!row || !row.totp_enabled) throw new AuthError(409, 'Two-factor sign-in is not on');
+  const candidate = String(password ?? '').slice(0, MAX_PASSWORD_LENGTH + 1);
+  if (!verifyPassword(candidate, row.password_hash)) throw new AuthError(401, 'The password is not right');
+  if (checkSecondFactor(db, row, code, now) === null) throw new AuthError(400, 'That code is not right');
+}
+
+export function disableTwoFactor(db, userId, password, code, now = Date.now()) {
+  assertPasswordAndCode(db, userId, password, code, now);
+  clearTwoFactor(db, userId);
+}
+
+export function regenerateRecoveryCodes(db, userId, password, code, now = Date.now()) {
+  assertPasswordAndCode(db, userId, password, code, now);
+  const codes = totp.newRecoveryCodes();
+  transaction(db, () => replaceRecoveryCodes(db, userId, codes));
+  return codes;
+}
+
+/** Removes two-factor sign-in from an account: used by the owner, and by an administrator who resets it. */
+export function clearTwoFactor(db, userId) {
+  transaction(db, () => {
+    db.prepare('UPDATE users SET totp_secret = NULL, totp_enabled = 0, totp_last_step = -1 WHERE id = ?').run(userId);
+    db.prepare('DELETE FROM totp_recovery WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM login_challenges WHERE user_id = ?').run(userId);
+  });
 }
 
 export function userFromToken(db, token, now = Date.now()) {

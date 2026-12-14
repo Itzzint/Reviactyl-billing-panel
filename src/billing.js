@@ -1,4 +1,5 @@
 import { transaction } from './db.js';
+import { audit } from './audit.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -111,6 +112,11 @@ export function requireAdmin(user) {
   if (!user?.isAdmin) throw new BillingError(403, 'Admin access required');
 }
 
+/** Read access for the admin area: full admins and support staff. */
+export function requireStaff(user) {
+  if (!user?.isAdmin && !user?.isSupport) throw new BillingError(403, 'Admin access required');
+}
+
 const PLAN_ID_PATTERN = /^[a-z0-9][a-z0-9-]{1,31}$/;
 const NUMERIC_RULES = {
   monthlyCents: { min: 0, max: 1_000_000, label: 'Monthly price (in cents)' },
@@ -118,9 +124,39 @@ const NUMERIC_RULES = {
   memoryMb: { min: 128, max: 1_048_576, label: 'Memory (MB)' },
   diskMb: { min: 512, max: 10_485_760, label: 'Disk (MB)' },
   cpuPct: { min: 10, max: 10_000, label: 'CPU (%)' },
-  pteroEggId: { min: 1, max: 10_000_000, label: 'Pterodactyl egg ID' },
   sortOrder: { min: -1000, max: 1000, label: 'Display order' },
 };
+
+const EGG_OPTION_LIMIT = 10;
+
+/**
+ * The eggs a customer can choose from on a plan. Each option is an egg, the Docker image it runs with
+ * and its startup command. Input from older callers (pteroEggId, pteroDockerImage, pteroStartup) still
+ * works: it becomes the plan's only egg.
+ */
+function eggOptionsFrom(input, errors) {
+  let raw = input.eggOptions;
+  if (raw === undefined || raw === null) {
+    raw = [{ eggId: input.pteroEggId, eggName: '', dockerImage: input.pteroDockerImage, startup: input.pteroStartup }];
+  }
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > EGG_OPTION_LIMIT) {
+    errors.push(`A plan needs 1-${EGG_OPTION_LIMIT} eggs for customers to choose from`);
+    return [];
+  }
+  const seen = new Set();
+  return raw.map((o) => {
+    const eggId = Number(o?.eggId);
+    const dockerImage = String(o?.dockerImage ?? '').trim();
+    const startup = String(o?.startup ?? '').trim();
+    const eggName = String(o?.eggName ?? '').trim().slice(0, 120);
+    if (!Number.isInteger(eggId) || eggId < 1 || eggId > 10_000_000) errors.push('Each egg must be a valid Pterodactyl egg ID');
+    else if (seen.has(eggId)) errors.push('Each egg can be listed only once');
+    seen.add(eggId);
+    if (dockerImage.length < 1 || dockerImage.length > 200) errors.push('Docker image is required for every egg');
+    if (startup.length < 1 || startup.length > 2000) errors.push('Startup command is required for every egg');
+    return { eggId, eggName, dockerImage, startup };
+  });
+}
 
 /**
  * Validates plan input from the admin panel and returns column values.
@@ -168,10 +204,8 @@ export function validatePlanInput(input, { creating }) {
   }
   if (placement === 'fixed' && nodeId === null) errors.push('Choose the node for a fixed placement');
 
-  const dockerImage = String(input.pteroDockerImage ?? '').trim();
-  if (dockerImage.length < 1 || dockerImage.length > 200) errors.push('Docker image is required');
-  const startup = String(input.pteroStartup ?? '').trim();
-  if (startup.length < 1 || startup.length > 2000) errors.push('Startup command is required');
+  const eggOptions = eggOptionsFrom(input, errors);
+  const firstEgg = eggOptions[0] ?? { eggId: 0, dockerImage: '', startup: '' };
 
   let features = input.features ?? [];
   if (typeof features === 'string') features = features.split('\n');
@@ -195,9 +229,11 @@ export function validatePlanInput(input, { creating }) {
     memory_mb: numbers.memoryMb,
     disk_mb: numbers.diskMb,
     cpu_pct: numbers.cpuPct,
-    ptero_egg_id: numbers.pteroEggId,
-    ptero_docker_image: dockerImage,
-    ptero_startup: startup,
+    // The first egg mirrors the plan's default; each purchase stores the egg the customer chose.
+    ptero_egg_id: firstEgg.eggId,
+    ptero_docker_image: firstEgg.dockerImage,
+    ptero_startup: firstEgg.startup,
+    egg_options: JSON.stringify(eggOptions),
     placement,
     node_id: placement === 'fixed' ? nodeId : null,
     features: JSON.stringify(features),
@@ -205,18 +241,37 @@ export function validatePlanInput(input, { creating }) {
   };
 }
 
+/** A plan ID made from its name: lowercase, dashes, unique, within the ID rules. */
+export function planIdFor(db, name) {
+  const words = String(name ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  const base = (words.length >= 2 ? words : `${words}plan`).slice(0, 32).replace(/-+$/, '') || 'plan';
+  let candidate = base;
+  for (let n = 2; db.prepare('SELECT 1 FROM plans WHERE id = ?').get(candidate); n++) {
+    const suffix = `-${n}`;
+    candidate = `${base.slice(0, 32 - suffix.length).replace(/-+$/, '')}${suffix}`;
+  }
+  return candidate;
+}
+
 export function createPlan(db, actor, input) {
   requireAdmin(actor);
-  const row = validatePlanInput(input, { creating: true });
+  const id = input.id ? input.id : planIdFor(db, input.name);
+  const row = validatePlanInput({ ...input, id }, { creating: true });
   if (db.prepare('SELECT 1 FROM plans WHERE id = ?').get(row.id)) {
     throw new BillingError(409, `A plan with ID "${row.id}" already exists`);
   }
   db.prepare(
     `INSERT INTO plans (id, name, status, weekly_cents, monthly_cents, yearly_cents, memory_mb, disk_mb, cpu_pct,
-                        ptero_egg_id, ptero_docker_image, ptero_startup, placement, node_id, features, sort_order)
+                        ptero_egg_id, ptero_docker_image, ptero_startup, egg_options, placement, node_id, features, sort_order)
      VALUES (@id, @name, @status, @weekly_cents, @monthly_cents, @yearly_cents, @memory_mb, @disk_mb, @cpu_pct,
-             @ptero_egg_id, @ptero_docker_image, @ptero_startup, @placement, @node_id, @features, @sort_order)`
+             @ptero_egg_id, @ptero_docker_image, @ptero_startup, @egg_options, @placement, @node_id, @features, @sort_order)`
   ).run(row);
+  audit(db, actor, 'plan.create', row.id, { name: row.name, status: row.status });
   return getPlan(db, row.id, { admin: true });
 }
 
@@ -241,10 +296,11 @@ export function updatePlan(db, actor, planId, input) {
         SET name = @name, status = @status, weekly_cents = @weekly_cents, monthly_cents = @monthly_cents,
             yearly_cents = @yearly_cents, memory_mb = @memory_mb, disk_mb = @disk_mb, cpu_pct = @cpu_pct,
             ptero_egg_id = @ptero_egg_id, ptero_docker_image = @ptero_docker_image,
-            ptero_startup = @ptero_startup, placement = @placement, node_id = @node_id,
+            ptero_startup = @ptero_startup, egg_options = @egg_options, placement = @placement, node_id = @node_id,
             features = @features, sort_order = @sort_order
       WHERE id = @id`
   ).run(row);
+  audit(db, actor, 'plan.update', planId, { name: row.name, status: row.status });
   return getPlan(db, planId, { admin: true });
 }
 
@@ -262,6 +318,7 @@ export function deletePlan(db, actor, planId) {
     );
   }
   db.prepare('DELETE FROM plans WHERE id = ?').run(planId);
+  audit(db, actor, 'plan.delete', planId);
 }
 
 // ---------------------------------------------------------------------------
@@ -286,7 +343,10 @@ function formatPlan(row, { admin }) {
     placement: row.placement,
     nodeId: row.node_id,
   };
+  const eggs = JSON.parse(row.egg_options || '[]');
+  plan.eggChoices = eggs.map(({ eggId, eggName, dockerImage }) => ({ eggId, eggName, dockerImage }));
   if (admin) {
+    plan.eggOptions = eggs;
     plan.ptero = {
       eggId: row.ptero_egg_id,
       dockerImage: row.ptero_docker_image,
@@ -432,6 +492,30 @@ function subscriptionRow(db, userId) {
   return db.prepare('SELECT * FROM subscriptions WHERE user_id = ?').get(userId) ?? null;
 }
 
+/** The egg a subscription's server is built from: the one chosen at purchase, or the plan's default. */
+function subscriptionEgg(sub, planRow) {
+  const options = JSON.parse(planRow.egg_options || '[]');
+  const eggId = sub.ptero_egg_id ?? planRow.ptero_egg_id;
+  const egg = options.find((o) => o.eggId === eggId);
+  if (!egg) return null;
+  return { eggId, eggName: egg.eggName, dockerImage: sub.ptero_docker_image ?? egg.dockerImage };
+}
+
+/** The ID of a customer's subscription, or null. */
+export function subscriptionIdFor(db, userId) {
+  return subscriptionRow(db, userId)?.id ?? null;
+}
+
+/** Records the egg a subscription's server uses, so later changes and renewals keep it. */
+export function setSubscriptionEgg(db, subscriptionId, { eggId, dockerImage, startup }) {
+  db.prepare('UPDATE subscriptions SET ptero_egg_id = ?, ptero_docker_image = ?, ptero_startup = ? WHERE id = ?').run(
+    eggId,
+    dockerImage,
+    startup,
+    subscriptionId
+  );
+}
+
 export function getSubscription(db, userId) {
   const sub = subscriptionRow(db, userId);
   if (!sub) return null;
@@ -449,6 +533,7 @@ export function getSubscription(db, userId) {
     periodEnd: sub.period_end,
     cancelAtPeriodEnd: Boolean(sub.cancel_at_period_end),
     nodeId: sub.node_id,
+    egg: subscriptionEgg(sub, planRow),
     plan: formatPlan(planRow, { admin: false }),
     priceCents: priceFor(planRow, sub.cycle),
     pending: pendingPlan
@@ -476,7 +561,10 @@ export function getSubscription(db, userId) {
       provisioned: sub.ptero_server_id != null,
       identifier: sub.ptero_identifier,
       suspended: Boolean(sub.suspended),
-      error: sub.provision_error,
+      deleteAt: sub.suspended && sub.suspended_at ? sub.suspended_at + SUSPENDED_DATA_MS : null,
+      // The panel's own error text can name internal addresses; customers get a plain message.
+      // Staff see the detail in the overview.
+      error: sub.provision_error ? 'The panel reported a problem. It will be retried automatically.' : null,
     },
   };
 }
@@ -666,7 +754,20 @@ export function resolveNode(plan, chosenNodeId) {
  * Starts a purchase. The subscription stays `pending_payment` until its first invoice is paid.
  * An invoice that the discount and balance cover in full is settled straight away.
  */
-export function purchase(db, user, { planId, cycle, nodeId, couponCode }, now = Date.now()) {
+/** The egg a customer chose on a plan. A plan with one egg needs no choice; several need one. */
+function chooseEgg(plan, eggId) {
+  const options = JSON.parse(plan.egg_options || '[]');
+  if (options.length === 0) throw new BillingError(409, `${plan.name} has no egg set up`);
+  if (eggId === undefined || eggId === null || eggId === '') {
+    if (options.length === 1) return options[0];
+    throw new BillingError(400, 'Choose an egg for your server');
+  }
+  const chosen = options.find((o) => o.eggId === Number(eggId));
+  if (!chosen) throw new BillingError(400, 'That egg is not offered on this plan');
+  return chosen;
+}
+
+export function purchase(db, user, { planId, cycle, nodeId, eggId, couponCode }, now = Date.now()) {
   if (!CYCLES.includes(cycle)) throw new BillingError(400, 'Invalid billing cycle');
 
   return transaction(db, () => {
@@ -679,6 +780,7 @@ export function purchase(db, user, { planId, cycle, nodeId, couponCode }, now = 
     }
 
     const chosenNode = resolveNode(plan, nodeId);
+    const chosenEgg = chooseEgg(plan, eggId);
     const existing = subscriptionRow(db, user.id);
     if (existing && existing.status !== 'cancelled') {
       throw new BillingError(409, 'You already have a plan. Change it from your current plan instead.');
@@ -712,7 +814,13 @@ export function purchase(db, user, { planId, cycle, nodeId, couponCode }, now = 
       );
     }
 
-    db.prepare('UPDATE subscriptions SET node_id = ? WHERE id = ?').run(chosenNode, subId);
+    db.prepare('UPDATE subscriptions SET node_id = ?, ptero_egg_id = ?, ptero_docker_image = ?, ptero_startup = ? WHERE id = ?').run(
+      chosenNode,
+      chosenEgg.eggId,
+      chosenEgg.dockerImage,
+      chosenEgg.startup,
+      subId
+    );
     if (coupon) {
       db.prepare('INSERT INTO coupon_redemptions (coupon_id, user_id, subscription_id, created_at) VALUES (?, ?, ?, ?)').run(
         coupon.id,
@@ -890,10 +998,11 @@ export function listInvoices(db, userId) {
 
 /** Customer accounts (not administrators), for the admin's customer list. */
 export function listCustomers(db, actor) {
-  requireAdmin(actor);
+  requireStaff(actor);
   return db
     .prepare(
-      `SELECT id, email, name, balance_cents, created_at FROM users WHERE is_admin = 0 ORDER BY created_at DESC, id DESC`
+      `SELECT id, email, name, balance_cents, created_at, totp_enabled FROM users
+        WHERE is_admin = 0 AND staff_role IS NULL ORDER BY created_at DESC, id DESC`
     )
     .all()
     .map((row) => ({
@@ -902,7 +1011,63 @@ export function listCustomers(db, actor) {
       name: row.name,
       balanceCents: row.balance_cents,
       createdAt: row.created_at,
+      totpEnabled: Boolean(row.totp_enabled),
     }));
+}
+
+/** Open invoices due within a day that have not had a reminder yet. */
+export function invoicesDueSoon(db, now) {
+  return db
+    .prepare(
+      `SELECT id, user_id FROM invoices
+        WHERE status = 'open' AND reminder_sent_at IS NULL AND due_at > ? AND due_at <= ?`
+    )
+    .all(now, now + DAY_MS);
+}
+
+export function markReminded(db, invoiceId, now) {
+  db.prepare('UPDATE invoices SET reminder_sent_at = ? WHERE id = ?').run(now, invoiceId);
+}
+
+/**
+ * Numbers for the admin overview: money received in the last 30 days, active plans by cycle, overdue
+ * invoices and servers that failed to provision.
+ */
+export function adminReport(db, actor, now = Date.now()) {
+  requireStaff(actor);
+  const since = now - 30 * 24 * 60 * 60 * 1000;
+  const received = db
+    .prepare('SELECT COALESCE(SUM(amount_cents), 0) AS cents, COUNT(*) AS payments FROM payments WHERE created_at >= ?')
+    .get(since);
+  const active = db
+    .prepare(
+      `SELECT plan_id, cycle, COUNT(*) AS n FROM subscriptions WHERE status = 'active' GROUP BY plan_id, cycle
+        ORDER BY plan_id, cycle`
+    )
+    .all();
+  const overdue = db
+    .prepare(
+      "SELECT COUNT(*) AS n, COALESCE(SUM(amount_cents), 0) AS cents FROM invoices WHERE status = 'open' AND due_at < ?"
+    )
+    .get(now);
+  const failures = db
+    .prepare(
+      `SELECT s.id, s.plan_id, s.provision_error, u.email
+         FROM subscriptions s JOIN users u ON u.id = s.user_id
+        WHERE s.provision_error IS NOT NULL AND s.status = 'active' ORDER BY s.id`
+    )
+    .all();
+  return {
+    receivedLast30Days: { cents: received.cents, payments: received.payments },
+    activeByPlan: active.map((r) => ({ planId: r.plan_id, cycle: r.cycle, count: r.n })),
+    overdueInvoices: { count: overdue.n, cents: overdue.cents },
+    provisioningFailures: failures.map((r) => ({
+      subscriptionId: r.id,
+      planId: r.plan_id,
+      email: r.email,
+      error: r.provision_error,
+    })),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -973,6 +1138,7 @@ export function processRenewals(db, now = Date.now()) {
       });
       // Fully covered by the discount and balance: nothing to collect.
       if (charge.netCents === 0) settle(db, charge.invoiceId, 'balance', now);
+      else actions.push({ type: 'invoice-issued', invoiceId: charge.invoiceId, userId: sub.user_id });
 
       if (planId !== sub.plan_id) {
         actions.push({ type: 'apply-plan', subscriptionId: sub.id, serverId: sub.ptero_server_id, planId });
@@ -1017,16 +1183,44 @@ export function subscriptionsNeedingSync(db) {
 // Server bookkeeping used by the service layer
 // ---------------------------------------------------------------------------
 
-export function setServerState(db, subscriptionId, { serverId, identifier, suspended, error }) {
+/** How long a suspended server's data is kept before the server is deleted. */
+export const SUSPENDED_DATA_DAYS = 3;
+export const SUSPENDED_DATA_MS = SUSPENDED_DATA_DAYS * 24 * 60 * 60 * 1000;
+
+export function setServerState(db, subscriptionId, { serverId, identifier, suspended, error }, now = Date.now()) {
   const sets = [];
   const params = [];
   if (serverId !== undefined) { sets.push('ptero_server_id = ?'); params.push(serverId); }
   if (identifier !== undefined) { sets.push('ptero_identifier = ?'); params.push(identifier); }
-  if (suspended !== undefined) { sets.push('suspended = ?'); params.push(suspended ? 1 : 0); }
+  if (suspended !== undefined) {
+    sets.push('suspended = ?');
+    params.push(suspended ? 1 : 0);
+    // The first suspension starts the clock; suspending again does not restart it.
+    sets.push(suspended ? 'suspended_at = COALESCE(suspended_at, ?)' : 'suspended_at = NULL');
+    if (suspended) params.push(now);
+  }
   if (error !== undefined) { sets.push('provision_error = ?'); params.push(error); }
   if (sets.length === 0) return;
   params.push(subscriptionId);
   db.prepare(`UPDATE subscriptions SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+}
+
+/** Suspended servers whose data has been kept long enough to delete. */
+export function suspendedServersDueForDeletion(db, suspendedBefore) {
+  return db
+    .prepare(
+      `SELECT id, user_id, ptero_server_id FROM subscriptions
+        WHERE suspended = 1 AND ptero_server_id IS NOT NULL AND suspended_at IS NOT NULL AND suspended_at <= ?`
+    )
+    .all(suspendedBefore);
+}
+
+/** The server is gone from the panel. A later payment creates a new, empty server. */
+export function setServerDeleted(db, subscriptionId) {
+  db.prepare(
+    `UPDATE subscriptions SET ptero_server_id = NULL, ptero_identifier = NULL, suspended = 0,
+        suspended_at = NULL, provision_error = NULL WHERE id = ?`
+  ).run(subscriptionId);
 }
 
 export function subscriptionById(db, id) {
@@ -1041,6 +1235,20 @@ export function userRowById(db, id) {
 
 export function setPterodactylUser(db, userId, pterodactylUserId) {
   db.prepare('UPDATE users SET pterodactyl_user_id = ? WHERE id = ?').run(pterodactylUserId, userId);
+}
+
+/** An invoice for printing: the customer who owns it, or staff. Anyone else gets 'not found'. */
+export function invoiceForViewer(db, user, number) {
+  const row = db
+    .prepare(
+      `SELECT i.*, u.email, u.name AS customer_name, u.id AS owner_id
+         FROM invoices i JOIN users u ON u.id = i.user_id WHERE i.number = ?`
+    )
+    .get(String(number));
+  if (!row || (row.owner_id !== user.id && !user.isAdmin && !user.isSupport)) {
+    throw new BillingError(404, 'Invoice not found');
+  }
+  return row;
 }
 
 export function invoiceByNumber(db, number) {

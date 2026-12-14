@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { attachSecretKey, encryptLegacySecrets } from './secrets.js';
 
 // Columns of the subscriptions table, in order. Used when a table is rebuilt by a migration.
 const SUBSCRIPTION_COLUMNS =
@@ -53,6 +54,23 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+-- A password was right and a second factor is still owed. Only a hash of the token is stored.
+CREATE TABLE IF NOT EXISTS login_challenges (
+  token_hash TEXT PRIMARY KEY,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL,
+  attempts   INTEGER NOT NULL DEFAULT 0
+);
+
+-- One-time recovery codes for two-factor sign-in. Only hashes are stored.
+CREATE TABLE IF NOT EXISTS totp_recovery (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  code_hash TEXT NOT NULL,
+  used_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_user ON totp_recovery(user_id);
 
 -- A plan is what customers buy. Each subscription provisions one Pterodactyl server
 -- built from the plan's limits, egg and docker image.
@@ -136,6 +154,29 @@ CREATE TABLE IF NOT EXISTS payments (
   amount_cents INTEGER NOT NULL,
   created_at   INTEGER NOT NULL
 );
+
+-- Record of administrator changes: who did what, and when. Never holds passwords.
+CREATE TABLE IF NOT EXISTS audit_log (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor_id    INTEGER,
+  actor_email TEXT NOT NULL,
+  action      TEXT NOT NULL,
+  target      TEXT,
+  detail      TEXT NOT NULL DEFAULT '{}',
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
+-- Small key/value settings changed in the admin area.
+CREATE TABLE IF NOT EXISTS settings (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+-- Attempts counted by the rate limiter, so limits survive a restart. Old rows are pruned.
+CREATE TABLE IF NOT EXISTS rate_hits (
+  key TEXT NOT NULL,
+  at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rate_hits ON rate_hits(key, at);
 `;
 
 function columnNames(db, table) {
@@ -166,8 +207,35 @@ function migrate(db) {
   addColumnIfMissing(db, 'subscriptions', 'coupon_id', 'INTEGER REFERENCES coupons(id)');
   addColumnIfMissing(db, 'subscriptions', 'coupon_periods_left', 'INTEGER CHECK (coupon_periods_left IS NULL OR coupon_periods_left >= 0)');
 
+  // Eggs a customer can choose from: a JSON list. Plans from earlier versions get their one egg.
+  addColumnIfMissing(db, 'plans', 'egg_options', "TEXT NOT NULL DEFAULT '[]'");
+  const legacy = db.prepare("SELECT id, ptero_egg_id, ptero_docker_image, ptero_startup FROM plans WHERE egg_options = '[]'").all();
+  for (const row of legacy) {
+    const option = { eggId: row.ptero_egg_id, eggName: '', dockerImage: row.ptero_docker_image, startup: row.ptero_startup };
+    db.prepare('UPDATE plans SET egg_options = ? WHERE id = ?').run(JSON.stringify([option]), row.id);
+  }
+
   const { sql } = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'subscriptions'").get();
   if (!sql.includes("'weekly'")) rebuildSubscriptions(db);
+
+  // Added after the rebuild, so they are not dropped by it. NULL means the plan's default egg.
+  addColumnIfMissing(db, 'subscriptions', 'ptero_egg_id', 'INTEGER');
+  addColumnIfMissing(db, 'subscriptions', 'ptero_docker_image', 'TEXT');
+  addColumnIfMissing(db, 'subscriptions', 'ptero_startup', 'TEXT');
+
+  // Support staff can read the admin area but change nothing. NULL for everyone else.
+  // When the server was suspended. Its data is kept for SUSPENDED_DATA_DAYS, then the server is deleted.
+  addColumnIfMissing(db, 'subscriptions', 'suspended_at', 'INTEGER');
+
+  // Two-factor sign-in (optional per account). The secret is kept in the database, like the other
+  // billing data; the database file itself must be protected (see Security in the README).
+  addColumnIfMissing(db, 'users', 'totp_secret', 'TEXT');
+  addColumnIfMissing(db, 'users', 'totp_enabled', 'INTEGER NOT NULL DEFAULT 0');
+  addColumnIfMissing(db, 'users', 'totp_last_step', 'INTEGER NOT NULL DEFAULT -1');
+
+  addColumnIfMissing(db, 'users', 'staff_role', "TEXT CHECK (staff_role IS NULL OR staff_role IN ('support'))");
+  // When the reminder email for an unpaid invoice was sent. NULL means not yet.
+  addColumnIfMissing(db, 'invoices', 'reminder_sent_at', 'INTEGER');
 }
 
 function rebuildSubscriptions(db) {
@@ -198,6 +266,8 @@ export function openDb(file = process.env.DB_PATH || 'data/billing.db') {
   if (file !== ':memory:') db.exec('PRAGMA journal_mode = WAL;');
   db.exec(SCHEMA);
   migrate(db);
+  attachSecretKey(db, file);
+  encryptLegacySecrets(db);
   return db;
 }
 

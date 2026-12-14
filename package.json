@@ -10,6 +10,6 @@
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning src/server.js",
     "renew": "node --disable-warning=ExperimentalWarning scripts/renew.js",
-    "test": "node --disable-warning=ExperimentalWarning --test test/billing.test.js test/api.test.js test/coupons.test.js test/security.test.js"
+    "test": "node --disable-warning=ExperimentalWarning --test test/billing.test.js test/api.test.js test/coupons.test.js test/security.test.js test/mailer.test.js test/twofactor.test.js test/hardening.test.js"
   }
 }

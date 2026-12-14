@@ -105,5 +105,47 @@ export class RateLimiter {
   }
 }
 
+/**
+ * The same rules as RateLimiter, with the hits kept in the database so a restart does not clear them.
+ * Used by the app; RateLimiter stays for tests and tools that need no database.
+ */
+export class DbRateLimiter {
+  constructor(db, now = () => Date.now()) {
+    this.db = db;
+    this.now = now;
+  }
+
+  #recent(key, windowMs) {
+    this.db.prepare('DELETE FROM rate_hits WHERE key = ? AND at <= ?').run(key, this.now() - windowMs);
+    return this.db
+      .prepare('SELECT at FROM rate_hits WHERE key = ? ORDER BY at')
+      .all(key)
+      .map((row) => row.at);
+  }
+
+  blocked(key, { max, windowMs }) {
+    const recent = this.#recent(key, windowMs);
+    if (recent.length < max) return 0;
+    return Math.ceil((recent[0] + windowMs - this.now()) / 1000);
+  }
+
+  record(key) {
+    const now = this.now();
+    this.db.prepare('INSERT INTO rate_hits (key, at) VALUES (?, ?)').run(key, now);
+    // No window in the app is longer than an hour, so older rows are never needed.
+    this.db.prepare('DELETE FROM rate_hits WHERE at < ?').run(now - 24 * 60 * 60 * 1000);
+  }
+
+  take(key, options) {
+    const wait = this.blocked(key, options);
+    if (wait === 0) this.record(key, options);
+    return wait;
+  }
+
+  clear(key) {
+    this.db.prepare('DELETE FROM rate_hits WHERE key = ?').run(key);
+  }
+}
+
 export const MINUTE = 60 * 1000;
 export const HOUR = 60 * MINUTE;

@@ -65,6 +65,31 @@ export class PterodactylClient {
     }
   }
 
+  /**
+   * Every egg on the panel, with the Docker images it can run and its default startup command.
+   * Nests and eggs come back together, so the nest name is kept with each egg.
+   */
+  async listEggs() {
+    const eggs = [];
+    for (let page = 1; ; page++) {
+      const data = await this.request('GET', `/nests?include=eggs&per_page=100&page=${page}`);
+      for (const nest of data.data) {
+        for (const egg of nest.attributes.relationships?.eggs?.data ?? []) {
+          const a = egg.attributes;
+          eggs.push({
+            id: a.id,
+            name: a.name,
+            nest: nest.attributes.name,
+            startup: a.startup ?? '',
+            defaultImage: a.docker_image ?? null,
+            dockerImages: a.docker_images ?? {},
+          });
+        }
+      }
+      if (!data.meta?.pagination || page >= data.meta.pagination.total_pages) return eggs;
+    }
+  }
+
   /** Nodes with their capacity and how much of it is already allocated. */
   listNodes() {
     return this.listAll('/nodes');
@@ -108,13 +133,13 @@ export class PterodactylClient {
   }
 
   /** Creates a server on a specific allocation (which fixes its node). Returns { id, identifier }. */
-  async createServer({ name, ownerId, plan, allocationId }) {
+  async createServer({ name, ownerId, plan, build, allocationId }) {
     const data = await this.request('POST', '/servers', {
       name,
       user: ownerId,
-      egg: plan.ptero_egg_id,
-      docker_image: plan.ptero_docker_image,
-      startup: plan.ptero_startup,
+      egg: build.eggId,
+      docker_image: build.dockerImage,
+      startup: build.startup,
       environment: {},
       limits: limitsFor(plan),
       feature_limits: FEATURE_LIMITS,
@@ -138,6 +163,22 @@ export class PterodactylClient {
       ...limitsFor(plan),
       feature_limits: FEATURE_LIMITS,
     });
+  }
+
+  /** Changes a server's egg, Docker image and startup command (the panel's startup endpoint). */
+  updateStartup(serverId, { eggId, dockerImage, startup }) {
+    return this.request('PATCH', `/servers/${serverId}/startup`, {
+      startup,
+      environment: {},
+      egg: eggId,
+      image: dockerImage,
+      skip_scripts: true,
+    });
+  }
+
+  /** Deletes a server from the panel. Its files and data are removed. */
+  deleteServer(serverId) {
+    return this.request('DELETE', `/servers/${serverId}`);
   }
 
   suspend(serverId) {

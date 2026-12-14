@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { extname, resolve, sep } from 'node:path';
+import { basename, extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
 import * as auth from './auth.js';
@@ -9,11 +9,19 @@ import * as billing from './billing.js';
 import { BillingError } from './billing.js';
 import * as coupons from './coupons.js';
 import * as service from './service.js';
+import * as staff from './staff.js';
+import { audit, listAudit } from './audit.js';
+import { REQUIRE_2FA_STAFF, getSetting, requiresTwoFactorForStaff, setSetting, twoFactorRequired } from './settings.js';
+import { LAST_BACKUP, backupDue, defaultBackupDir, listBackups, runBackup } from './backup.js';
+import * as totp from './totp.js';
+import { mailerFromEnv } from './mailer.js';
+import { renderInvoice } from './invoice-view.js';
+import { makeNotifier, invoiceIssuedText, paymentReceivedText } from './notify.js';
 import { PterodactylClient, PterodactylError } from './pterodactyl.js';
 import {
   HOUR,
   MINUTE,
-  RateLimiter,
+  DbRateLimiter,
   clearedSessionCookie,
   clientAddress,
   isSameOrigin,
@@ -138,6 +146,13 @@ function send(res, status, payload, headers = {}) {
   res.end(body);
 }
 
+/** An ID from the URL: a positive whole number, or a 400. */
+function idParam(value) {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1) throw new BillingError(400, 'Invalid ID');
+  return n;
+}
+
 function requireString(value, field) {
   if (typeof value !== 'string' || value.trim() === '') throw new ValidationError(`${field} is required`);
   return value.trim();
@@ -148,11 +163,18 @@ export function createApp({
   ptero = unconfiguredPanel(),
   secureCookies = process.env.COOKIE_SECURE !== 'false',
   trustProxy = process.env.TRUST_PROXY === 'true',
-  limiter = new RateLimiter(),
+  limiter = new DbRateLimiter(db),
+  mailer = mailerFromEnv(),
+  panelUrl = (process.env.PTERODACTYL_URL ?? '').replace(/\/+$/, '') || null,
+  backupDir = defaultBackupDir(process.env.DB_PATH || 'data/billing.db'),
+  backupKeep = Number(process.env.BACKUP_KEEP) || 14,
+  backupsEnabled = process.env.BACKUPS_ENABLED !== 'false',
 }) {
+  const notify = makeNotifier(db, mailer);
   const routes = [];
-  const add = (method, pattern, handler, { auth: needsAuth = true, admin = false } = {}) => {
-    routes.push({ method, ...compile(pattern), handler, needsAuth, admin });
+  // staffRead: support staff may call this route, but only with GET.
+  const add = (method, pattern, handler, { auth: needsAuth = true, admin = false, staffRead = false } = {}) => {
+    routes.push({ method, ...compile(pattern), handler, needsAuth, admin, staffRead });
   };
   const cookieOptions = { secure: secureCookies };
 
@@ -199,8 +221,46 @@ export function createApp({
       throw new BillingError(401, 'Invalid email or password');
     }
     limiter.clear(emailKey);
+    // Two-factor sign-in on: no session yet, the app asks for the code next.
+    if (session.challenge) return { body: { needsCode: true, challenge: session.challenge } };
     return { body: { user: session.user }, session: session.token };
   }, { auth: false });
+
+  add('POST', '/api/auth/login/verify', async ({ body, ip }) => {
+    takeOrRefuse(`login-code-ip:${ip}`, { max: 30, windowMs: 15 * MINUTE });
+    const session = auth.completeLogin(db, String(body.challenge ?? ''), String(body.code ?? ''));
+    if (!session) throw new BillingError(401, 'That code is not right, or the sign-in expired. Sign in again.');
+    return { body: { user: session.user }, session: session.token };
+  }, { auth: false });
+
+  // --- Two-factor sign-in for every account ----------------------------
+  add('POST', '/api/account/2fa/start', async ({ user }) => {
+    const secret = auth.startTwoFactorSetup(db, user.id);
+    return { body: { secret, uri: totp.otpauthUri(secret, user.email) } };
+  });
+  add('POST', '/api/account/2fa/enable', async ({ user, body }) => {
+    takeOrRefuse(`2fa-user:${user.id}`, { max: 10, windowMs: 15 * MINUTE });
+    return { body: { recoveryCodes: auth.enableTwoFactor(db, user.id, String(body.code ?? '')) } };
+  });
+  add('POST', '/api/account/2fa/disable', async ({ user, body }) => {
+    takeOrRefuse(`2fa-user:${user.id}`, { max: 10, windowMs: 15 * MINUTE });
+    auth.disableTwoFactor(db, user.id, body.password, String(body.code ?? ''));
+    return { body: { ok: true } };
+  });
+  add('POST', '/api/account/2fa/recovery-codes', async ({ user, body }) => {
+    takeOrRefuse(`2fa-user:${user.id}`, { max: 10, windowMs: 15 * MINUTE });
+    return { body: { recoveryCodes: auth.regenerateRecoveryCodes(db, user.id, body.password, String(body.code ?? '')) } };
+  });
+  // An administrator clears it for someone who lost their phone and recovery codes.
+  add('POST', '/api/admin/users/:id/reset-2fa', async ({ user, params }) => {
+    billing.requireAdmin(user);
+    const id = idParam(params.id);
+    const row = billing.userRowById(db, id);
+    if (!row) throw new BillingError(404, 'No such account');
+    auth.clearTwoFactor(db, id);
+    audit(db, user, 'user.2fa_reset', row.email);
+    return { body: { ok: true } };
+  }, { admin: true });
 
   add('POST', '/api/auth/logout', async ({ token }) => {
     auth.logout(db, token);
@@ -208,7 +268,9 @@ export function createApp({
   });
 
   add('GET', '/api/me', async ({ user }) => ({
-    body: { user: { ...user, balanceCents: billing.balanceOf(db, user.id) } },
+    body: {
+      user: { ...user, balanceCents: billing.balanceOf(db, user.id), twoFactorRequired: twoFactorRequired(db, user) },
+    },
   }));
 
   add('GET', '/api/health', async () => ({ body: { ok: true } }), { auth: false });
@@ -224,18 +286,37 @@ export function createApp({
   add('GET', '/api/nodes', async () => ({ body: { nodes: await service.listNodes(ptero) } }));
 
   // --- Subscription ----------------------------------------------------
-  add('GET', '/api/subscription', async ({ user }) => ({
-    body: { subscription: billing.getSubscription(db, user.id) },
-  }));
+  add('GET', '/api/subscription', async ({ user }) => {
+    const subscription = billing.getSubscription(db, user.id);
+    if (subscription?.server?.identifier && panelUrl) {
+      subscription.server.panelUrl = `${panelUrl}/server/${subscription.server.identifier}`;
+    }
+    return { body: { subscription } };
+  });
 
   add('POST', '/api/subscription/purchase', async ({ user, body }) => {
     const result = await service.purchase(db, ptero, user, {
       planId: requireString(body.planId, 'planId'),
       cycle: requireString(body.cycle, 'cycle'),
       nodeId: body.nodeId,
+      eggId: body.eggId,
       couponCode: body.couponCode,
     });
+    const issued = !result.activated && result.invoiceId != null ? invoiceIssuedText(db, result.invoiceId) : null;
+    if (issued) notify(user.id, issued.subject, issued.text);
     return { status: 201, body: { result, subscription: billing.getSubscription(db, user.id) } };
+  });
+
+  add('POST', '/api/subscription/egg', async ({ user, body }) => {
+    takeOrRefuse(`server-action:${user.id}`, { max: 30, windowMs: 15 * MINUTE });
+    await service.switchEgg(db, ptero, user.id, Number(body.eggId));
+    return { body: { subscription: billing.getSubscription(db, user.id) } };
+  });
+
+  add('POST', '/api/subscription/startup/reset', async ({ user }) => {
+    takeOrRefuse(`server-action:${user.id}`, { max: 30, windowMs: 15 * MINUTE });
+    await service.resetStartup(db, ptero, user.id);
+    return { body: { subscription: billing.getSubscription(db, user.id) } };
   });
 
   add('POST', '/api/subscription/change', async ({ user, body }) => {
@@ -258,6 +339,9 @@ export function createApp({
 
   // --- Invoices ----------------------------------------------------------
   add('GET', '/api/invoices', async ({ user }) => ({ body: { invoices: billing.listInvoices(db, user.id) } }));
+  add('GET', '/api/invoices/:number/print', async ({ user, params }) => ({
+    html: renderInvoice(billing.invoiceForViewer(db, user, params.number)),
+  }));
 
   // --- Coupons (customers) -----------------------------------------------
   // Shows what a plan coupon would take off, before the customer buys.
@@ -284,13 +368,15 @@ export function createApp({
   // Adds a top-up code's credit to the customer's balance. The balance then pays open invoices.
   add('POST', '/api/coupons/redeem', async ({ user, body, ip }) => {
     couponAttempt({ user, ip });
-    return { body: await service.redeemCredit(db, ptero, user, requireString(body.code, 'code')) };
+    const result = await service.redeemCredit(db, ptero, user, requireString(body.code, 'code'));
+    if (result.addedCents > 0) notify(user.id, ...Object.values(paymentReceivedText(result)));
+    return { body: result };
   });
 
   // --- Coupons (admins) --------------------------------------------------
   add('GET', '/api/admin/coupons', async ({ user }) => ({
     body: { coupons: coupons.listCoupons(db, user) },
-  }), { admin: true });
+  }), { admin: true, staffRead: true });
 
   add('POST', '/api/admin/coupons', async ({ user, body }) => ({
     status: 201,
@@ -324,12 +410,79 @@ export function createApp({
   // --- Open invoices (paid from balance only) ----------------------------
   add('GET', '/api/admin/invoices', async () => ({
     body: { invoices: billing.listOpenInvoices(db) },
+  }), { admin: true, staffRead: true });
+
+  // Panel eggs, so the plan form can offer a choice instead of asking for numbers and image names.
+  add('GET', '/api/admin/eggs', async () => ({ body: { eggs: await service.listEggs(ptero) } }), { admin: true, staffRead: true });
+
+  // --- Overview, staff and audit trail ---------------------------------
+  add('GET', '/api/admin/report', async ({ user }) => ({ body: { report: billing.adminReport(db, user) } }), {
+    admin: true,
+    staffRead: true,
+  });
+  add('GET', '/api/admin/audit', async ({ user }) => {
+    billing.requireStaff(user);
+    return { body: { entries: listAudit(db) } };
+  }, { admin: true, staffRead: true });
+  add('GET', '/api/admin/staff', async ({ user }) => ({ body: { staff: staff.listStaff(db, user) } }), {
+    admin: true,
+    staffRead: true,
+  });
+  add('POST', '/api/admin/staff', async ({ user, body }) => ({
+    status: 201,
+    body: {
+      staff: staff.createStaff(db, user, {
+        email: requireString(body.email, 'email'),
+        name: requireString(body.name, 'name'),
+        password: requireString(body.password, 'password'),
+        role: requireString(body.role, 'role'),
+      }),
+    },
+  }), { admin: true });
+  // --- Settings and backups ------------------------------------------------
+  const backupStatus = () => {
+    const files = listBackups(backupDir);
+    return {
+      enabled: backupsEnabled,
+      lastAt: Number(getSetting(db, LAST_BACKUP, '0')) || null,
+      count: files.length,
+      latest: files[0]?.name ?? null,
+      keep: backupKeep,
+      everyHours: Number(process.env.BACKUP_EVERY_HOURS) || 24,
+    };
+  };
+
+  add('GET', '/api/admin/settings', async () => ({
+    body: { settings: { require2faForStaff: requiresTwoFactorForStaff(db) }, backups: backupStatus() },
+  }), { admin: true, staffRead: true });
+
+  add('PUT', '/api/admin/settings', async ({ user, body }) => {
+    billing.requireAdmin(user);
+    if (typeof body.require2faForStaff !== 'boolean') throw new BillingError(400, 'require2faForStaff must be true or false');
+    setSetting(db, REQUIRE_2FA_STAFF, body.require2faForStaff ? '1' : '0');
+    audit(db, user, 'settings.update', REQUIRE_2FA_STAFF, { value: body.require2faForStaff });
+    return { body: { settings: { require2faForStaff: body.require2faForStaff } } };
+  }, { admin: true });
+
+  add('POST', '/api/admin/backups', async ({ user }) => {
+    billing.requireAdmin(user);
+    if (!backupsEnabled) throw new BillingError(400, 'Backups are turned off (BACKUPS_ENABLED=false).');
+    const file = runBackup(db, backupDir, backupKeep);
+    audit(db, user, 'backup.create', basename(file));
+    return { body: { backups: backupStatus() } };
+  }, { admin: true });
+
+  add('PUT', '/api/admin/staff/:id', async ({ user, params, body }) => ({
+    body: { staff: staff.setStaffRole(db, user, idParam(params.id), requireString(body.role, 'role')) },
+  }), { admin: true });
+  add('POST', '/api/admin/subscriptions/:id/retry', async ({ user, params }) => ({
+    body: { result: await service.retryProvisioning(db, ptero, user, idParam(params.id)) },
   }), { admin: true });
 
   // --- Customers and passwords (admins only) -----------------------------
   add('GET', '/api/admin/customers', async ({ user }) => ({
     body: { customers: billing.listCustomers(db, user) },
-  }), { admin: true });
+  }), { admin: true, staffRead: true });
 
   // Sets a new random password for a customer and returns it once. There is no self-service reset.
   add('POST', '/api/admin/customers/:id/reset-password', async ({ user, params }) => {
@@ -361,7 +514,13 @@ export function createApp({
     if (route.needsAuth) {
       user = auth.userFromToken(db, token);
       if (!user) throw new BillingError(401, 'Not signed in');
-      if (route.admin && !user.isAdmin) throw new BillingError(403, 'Admin access required');
+      if (route.admin && twoFactorRequired(db, user)) {
+        throw new BillingError(403, 'Turn on two-factor sign-in on your account page to use the admin area.');
+      }
+      if (route.admin) {
+        const supportCanRead = route.staffRead && user.isSupport && route.method === 'GET';
+        if (!user.isAdmin && !supportCanRead) throw new BillingError(403, 'Admin access required');
+      }
     }
 
     const body = changes ? parseJsonObject(await readBody(req)) : {};
@@ -371,6 +530,11 @@ export function createApp({
     const headers = { ...securityHeaders({ secure: secureCookies }) };
     if (result.session) headers['Set-Cookie'] = sessionCookie(result.session, cookieOptions);
     if (result.clearSession) headers['Set-Cookie'] = clearedSessionCookie(cookieOptions);
+    if (result.html !== undefined) {
+      res.writeHead(200, { ...headers, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(result.html);
+      return;
+    }
     send(res, result.status ?? 200, result.body, headers);
   }
 
@@ -439,16 +603,29 @@ export function bootstrapAdmin(db, env = process.env) {
  * Runs are never overlapped: if one is still going when the next is due, that tick is skipped.
  * Returns a function that stops the timer.
  */
-export function startRenewalScheduler(db, ptero, { intervalMs = 60 * 60 * 1000, log = console } = {}) {
+export function startRenewalScheduler(
+  db,
+  ptero,
+  { intervalMs = 60 * 60 * 1000, log = console, notify, renewals = true, backups = null } = {}
+) {
   let running = false;
   const tick = async () => {
     if (running) return;
     running = true;
     try {
-      const summary = await service.runRenewals(db, ptero, Date.now());
-      log.log('[renewals]', JSON.stringify(summary));
+      if (renewals) {
+        const summary = await service.runRenewals(db, ptero, Date.now(), notify);
+        log.log('[renewals]', JSON.stringify(summary));
+      }
     } catch (err) {
       log.error('[renewals] failed:', err.message);
+    }
+    try {
+      if (backups && backupDue(db, Date.now(), backups.everyMs)) {
+        log.log('[backup]', basename(runBackup(db, backups.dir, backups.keep)));
+      }
+    } catch (err) {
+      log.error('[backup] failed:', err.message);
     } finally {
       running = false;
     }
@@ -474,7 +651,18 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const port = Number(process.env.PORT) || 3000;
   const ptero = panelFromEnv();
   const server = createServer(createApp({ db, ptero }));
-  if (process.env.RENEWALS_ENABLED !== 'false') startRenewalScheduler(db, ptero);
+  const backupsOn = process.env.BACKUPS_ENABLED !== 'false';
+  startRenewalScheduler(db, ptero, {
+    notify: makeNotifier(db, mailerFromEnv()),
+    renewals: process.env.RENEWALS_ENABLED !== 'false',
+    backups: backupsOn
+      ? {
+          dir: defaultBackupDir(process.env.DB_PATH || 'data/billing.db'),
+          keep: Number(process.env.BACKUP_KEEP) || 14,
+          everyMs: (Number(process.env.BACKUP_EVERY_HOURS) || 24) * 60 * 60 * 1000,
+        }
+      : null,
+  });
   server.listen(port, () => {
     console.log(`Reviactyl billing running at http://localhost:${port}`);
     if (auth.needsSetup(db)) console.log('First run: open the page in a browser to create the administrator account.');

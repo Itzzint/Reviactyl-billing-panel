@@ -15,7 +15,9 @@ npm start                                                 # http://localhost:300
 
 Open the page. The first visit asks you to create the **administrator account**. That is the only account created during setup, and the setup screen closes as soon as it exists. Customers register themselves afterwards.
 
-Other environment variables: `PORT` (default 3000), `DB_PATH` (default `data/billing.db`), `COOKIE_SECURE` (default `true`; sessions only travel over HTTPS) and `TRUST_PROXY` (default `false`; set `true` behind a reverse proxy so rate limits see real addresses). See Security.
+Other environment variables: `PORT` (default 3000), `DB_PATH` (default `data/billing.db`), `COOKIE_SECURE` (default `true`; sessions only travel over HTTPS) and `TRUST_PROXY` (default `false`; set `true` behind a reverse proxy so rate limits see real addresses). `DATA_ENCRYPTION_KEY` (optional; see Two-factor sign-in). Backups: `BACKUPS_ENABLED` (default `true`), `BACKUP_DIR` (default `backups` next to the database), `BACKUP_KEEP` (default `14`) and `BACKUP_EVERY_HOURS` (default `24`). See Backups. See Security.
+
+Email (optional): set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` and `SMTP_SECURE` (`true` for implicit TLS on port 465; otherwise STARTTLS is used when the server offers it). Without `SMTP_HOST` no email is sent. A password is never sent over an unencrypted connection. Customers get emails when an invoice is issued (including renewal invoices), a day before an unpaid invoice is due, when a top-up pays invoices, and when a server is suspended or deleted.
 
 ### Pterodactyl API key
 
@@ -54,10 +56,10 @@ Renewals run automatically inside the container, so there is nothing to schedule
 
 Plans are created from the admin area of the panel. Each plan has:
 
-- **Plan ID**: 2-32 characters, lowercase letters, digits and dashes. It cannot be changed later.
+- **Plan ID**: made automatically from the name (lowercase, dashes, up to 32 characters; a repeated name gets `-2`, `-3`…). It cannot be changed later.
 - **Name**, **monthly** and **yearly** prices (USD), and **memory**, **disk** and **CPU** limits, which are applied to the server.
 - **Status**, explained below.
-- **Egg ID**, **Docker image** and **startup command**: the Pterodactyl egg the server is built from. Find the egg ID in the panel's nest and egg settings.
+- **Egg**: chosen from the list of eggs the panel reports. The **Docker image** list follows the chosen egg, and the **startup command** is filled in from the egg. You can edit the startup command for this plan.
 - **Placement**: customer can select, random, or a fixed node (see above).
 - **Display order** and a **feature list** (up to 12 lines) shown to customers.
 
@@ -103,7 +105,9 @@ There is no "mark as paid". Admins see unpaid invoices under **Unpaid invoices**
 
 The app runs the renewal job itself, once an hour and once shortly after every start. No cron job or host setup is needed, with or without Docker. Set `RENEWALS_ENABLED=false` only if you run the job elsewhere. To run it by hand: `npm run renew`.
 
-Each run issues renewal invoices, applies scheduled changes, ends cancelled plans, suspends overdue servers, cancels unpaid first purchases after their due date, and retries any server that failed to be created or updated. It is safe to run as often as you like.
+Each run issues renewal invoices (and emails them to the customer), sends a reminder for unpaid invoices due within a day, applies scheduled changes, ends cancelled plans, suspends overdue servers, cancels unpaid first purchases after their due date, and retries any server that failed to be created or updated. It is safe to run as often as you like.
+
+**Overdue servers:** a suspended server stays suspended on the panel and its files and data are kept for 3 days (`SUSPENDED_DATA_DAYS` in `src/billing.js`). After 3 days the renewal job deletes the server from the panel. Paying the invoice before then restores the server with its data; paying after the deletion creates a new, empty server. Customers are emailed when a server is suspended and when it is deleted.
 
 ## Security
 
@@ -113,6 +117,7 @@ What is in place:
 - **Cross-site requests** are refused: every change must come from this site (checked with `Sec-Fetch-Site` and `Origin`) and must be JSON, which other sites cannot send without permission. Combined with the cookie setting, this covers cross-site request forgery.
 - **Cross-site scripting**: all text from the database and the panel is escaped before it is shown, and a content security policy only runs scripts from this site, so injected inline script does nothing.
 - **Brute force**: failed sign-ins are limited per address (30 per 15 minutes) and per email (10 per 15 minutes). Sign-up is limited per address, and coupon codes per account and per address (30 and 120 per 15 minutes), so codes cannot be guessed.
+- **Two-factor sign-in** is optional for every account (time-based codes from an authenticator app, with one-time recovery codes). Codes cannot be reused, and an administrator can turn it off for someone who lost their phone.
 - **Passwords** are at least 10 characters, hashed with scrypt, and capped at 200 characters.
 - **Errors** do not show panel details or stack traces to customers. The details go to the server log.
 - **Headers**: frames are refused (`X-Frame-Options`, `frame-ancestors`), content types are fixed, and HSTS is sent over HTTPS. Requests cannot read files outside the public folder.
@@ -161,6 +166,12 @@ All endpoints except setup, registration, login and health require `Authorizatio
 | GET | `/api/admin/invoices` | Unpaid invoices across all customers (admin) |
 | GET | `/api/admin/customers` | Customer accounts with their balances (admin) |
 | POST | `/api/admin/customers/:id/reset-password` | New random billing password, returned once. The panel password is not changed (admin) |
+| POST | `/api/admin/users/:id/reset-2fa` | Turns off two-factor sign-in for an account (admin) |
+| POST | `/api/auth/login/verify` | Second sign-in step: `{challenge, code}` where code is an authenticator code or a recovery code |
+| POST | `/api/account/2fa/start` | Creates a secret for setup; returns `{secret, uri}` |
+| POST | `/api/account/2fa/enable` | `{code}`: turns it on and returns the 10 recovery codes once |
+| POST | `/api/account/2fa/disable` | `{password, code}`: turns it off |
+| POST | `/api/account/2fa/recovery-codes` | `{password, code}`: replaces the recovery codes |
 | POST | `/api/admin/plans` | Create a plan (admin) |
 | PUT | `/api/admin/plans/:id` | Edit a plan, including its status (admin) |
 | DELETE | `/api/admin/plans/:id` | Delete an unused plan (admin) |
@@ -174,8 +185,8 @@ The panel calls (nodes, locations, free allocations, and `allocation` on server 
 ## Not built yet
 
 - **Card payments.** Checkout and a payment provider's notifications. Until then, the only way to pay is a top-up code, and a card payment would simply add balance.
-- **Email**: invoice, renewal and suspension notices. Customers learn about these from their account page for now.
-- **Audit log** for plan and coupon changes, and an admin view of customers and their servers.
+- **Email from a payment provider** (payment confirmations, failed payments). Comes with card payments.
+- **Off-site backups.** Copies are made on the server; copying them elsewhere is yours to set up.
 - **Taxes and other currencies**: USD only.
 
 ## Billing cycles, coupons and balance
@@ -223,6 +234,25 @@ If no administrator can sign in, reset the administrator's password on the serve
 docker compose exec billing node scripts/set-password.js admin@example.com 'a-new-password'
 ```
 
+## Two-factor sign-in
+
+Each account can turn on two-factor sign-in itself, on the billing page under **Two-factor sign-in**. Setup:
+
+1. Click **Set up two-factor sign-in**, add the secret to an authenticator app, and type the 6-digit code it shows.
+2. Save the 10 recovery codes that appear. They are shown only once. Each one signs you in once.
+
+When it is on, signing in asks for the password first and then a code from the app (or a recovery code). Turning it off, or making new recovery codes, needs the password and a current code. If the phone is lost and no recovery code is at hand, an administrator clicks **Reset 2FA** next to the customer. The customer then signs in with the password alone and can turn it on again.
+
+Secrets are encrypted in the database with AES-256-GCM. The key is `DATA_ENCRYPTION_KEY` if you set it. Otherwise the app creates a random key in `secret.key` next to the database on first start. Keep that key: without it the secrets cannot be read, and each account's two-factor sign-in must be reset by an administrator. Changing `DATA_ENCRYPTION_KEY` after secrets were stored has the same effect, so set it before the first sign-up with two-factor. Recovery codes are stored only as hashes.
+
+Two-factor sign-in is optional for customers. For admin and support accounts, an administrator can turn on **Require two-factor sign-in for admin and support accounts** under **Settings** in the admin area. Those accounts can still sign in, but the admin area stays locked until they turn it on from their account page. The administrator must have it on first, or the setting locks them out too.
+
+Administrators reset two-factor sign-in for a customer or staff member with **Reset 2FA** on the Customers or Staff table.
+
+## Backups
+
+The app copies the database itself, once shortly after each start and then every 24 hours (`BACKUP_EVERY_HOURS`). Each copy is a consistent snapshot taken while the app runs, saved in `backups` next to the database, and only the newest 14 (`BACKUP_KEEP`) are kept. **Back up now** in the admin Settings makes one at any time. The copies stay on the same server, so also copy the data volume to another place. The encryption key is not in the copies. Keep it with your configuration, or restore the whole volume, which includes `secret.key`.
+
 ### Upgrading an existing database
 
 Databases created by earlier versions are upgraded automatically at start-up. Existing subscriptions, invoices and plans are kept.
@@ -253,3 +283,17 @@ Databases created by earlier versions are upgraded automatically at start-up. Ex
 Setup instructions for a new server are in [setup.md](setup.md).
 
 Admins signing in are sent to `admin.html`, customers to `account.html`. Visiting a page you are not allowed to see redirects to the right place.
+
+## Staff, audit and overview
+
+- **Administrators** do everything, including adding staff, changing roles and retrying server setup.
+- **Support staff** can open the admin area and read customers, plans, invoices, coupons, the overview and the audit trail, but cannot change anything. Create them under Staff on the admin page. You cannot change your own role, and at least one administrator must remain.
+- Every administrator change (plans, coupons, staff roles, password resets, retries) is recorded in the audit trail with who did it and when. Passwords are never recorded.
+- The overview shows money received in the last 30 days, overdue invoices, active plans by cycle, and servers the panel failed to create or suspend. **Try again** retries one of them.
+
+## Customer server
+
+On the account page the customer sees the server's ID and a link to it in the panel. They can switch to another egg offered on their plan, and reset the startup command to the egg's default. Changing the egg applies at once and is not charged. When a plan change moves to a plan that does not offer the current egg, the server switches to that plan's first egg.
+
+Invoices have a **Print** link that opens a printable page (use the browser's print command to save it as PDF).
+

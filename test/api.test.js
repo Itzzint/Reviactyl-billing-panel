@@ -22,8 +22,8 @@ function fakePanel() {
       calls.push(['createUser', email]);
       return 7;
     },
-    async createServer({ ownerId, plan, allocationId }) {
-      calls.push(['createServer', ownerId, plan.id, allocationId]);
+    async createServer({ ownerId, plan, build, allocationId }) {
+      calls.push(['createServer', ownerId, plan.id, allocationId, build.eggId, build.dockerImage]);
       const id = nextServerId++;
       return { id, identifier: `srv${id}` };
     },
@@ -41,6 +41,14 @@ function fakePanel() {
     async listFreeAllocations(nodeId) {
       return [{ id: nodeId * 10 }];
     },
+    async updateStartup(serverId, { eggId, dockerImage, startup }) {
+      calls.push(['updateStartup', serverId, eggId, dockerImage, startup]);
+    },
+    async listEggs() {
+      return [
+        { id: 5, name: 'Minecraft', nest: 'Minecraft', startup: 'java -jar server.jar', defaultImage: 'img:latest', dockerImages: { 'Java 21': 'img:21', 'Java 17': 'img:17' } },
+      ];
+    },
     async applyLimits(serverId, plan) {
       calls.push(['applyLimits', serverId, plan.id]);
     },
@@ -49,6 +57,9 @@ function fakePanel() {
     },
     async unsuspend(serverId) {
       calls.push(['unsuspend', serverId]);
+    },
+    async deleteServer(serverId) {
+      calls.push(['deleteServer', serverId]);
     },
   };
 }
@@ -195,6 +206,42 @@ describe('API', () => {
     assert.equal((await call('POST', '/api/auth/register', { body: CUSTOMER })).status, 409);
     assert.equal((await call('POST', '/api/auth/register', { body: { ...CUSTOMER, email: 'x@example.com', password: 'short' } })).status, 400);
     customer2Token = (await call('POST', '/api/auth/register', { body: CUSTOMER_2 })).token;
+  });
+
+  test('the plan ID is made from the name, and is unique when the name repeats', async () => {
+    const first = await call('POST', '/api/admin/plans', { token: adminToken, body: { ...planBody(), id: undefined, name: 'Pro Plus!' } });
+    assert.equal(first.status, 201);
+    assert.equal(first.body.plan.id, 'pro-plus');
+    const second = await call('POST', '/api/admin/plans', { token: adminToken, body: { ...planBody(), id: undefined, name: 'Pro Plus' } });
+    assert.equal(second.status, 201);
+    assert.equal(second.body.plan.id, 'pro-plus-2');
+  });
+
+  test('the admin gets the eggs from the panel; customers cannot', async () => {
+    const eggs = await call('GET', '/api/admin/eggs', { token: adminToken });
+    assert.equal(eggs.status, 200);
+    assert.equal(eggs.body.eggs[0].id, 5);
+    assert.deepEqual(Object.keys(eggs.body.eggs[0].dockerImages), ['Java 21', 'Java 17']);
+    assert.equal((await call('GET', '/api/admin/eggs', { token: customerToken })).status, 403);
+  });
+
+  test('a plan lists each egg once, with a startup command for each', async () => {
+    const dup = await call('POST', '/api/admin/plans', {
+      token: adminToken,
+      body: planBody({ id: 'dupes', eggOptions: [
+        { eggId: 5, eggName: 'A', dockerImage: 'img', startup: 'run' },
+        { eggId: 5, eggName: 'A', dockerImage: 'img', startup: 'run' },
+      ] }),
+    });
+    assert.equal(dup.status, 400);
+    assert.match(dup.body.error, /only once/);
+
+    const noStartup = await call('POST', '/api/admin/plans', {
+      token: adminToken,
+      body: planBody({ id: 'nostart', eggOptions: [{ eggId: 5, eggName: 'A', dockerImage: 'img', startup: '' }] }),
+    });
+    assert.equal(noStartup.status, 400);
+    assert.match(noStartup.body.error, /Startup command is required/);
   });
 
   test('customers cannot reach the admin endpoints', async () => {
@@ -414,6 +461,44 @@ describe('API', () => {
     assert.equal(created[3], 10, 'allocation 10 belongs to node 1');
   });
 
+  test('the customer picks the egg on a plan that offers several; the server is built from that egg', async () => {
+    const created = await call('POST', '/api/admin/plans', {
+      token: adminToken,
+      body: planBody({
+        id: 'choice',
+        name: 'Choice',
+        placement: 'customer',
+        nodeId: null,
+        eggOptions: [
+          { eggId: 5, eggName: 'Minecraft', dockerImage: 'img:21', startup: 'java -jar server.jar' },
+          { eggId: 6, eggName: 'Rust', dockerImage: 'rust:latest', startup: './run' },
+        ],
+      }),
+    });
+    assert.equal(created.status, 201);
+    assert.deepEqual(created.body.plan.eggChoices.map((e) => e.eggId), [5, 6]);
+
+    const token = (await call('POST', '/api/auth/register', { body: { ...CUSTOMER, email: 'egg@example.com' } })).token;
+    const buy = (extra) => call('POST', '/api/subscription/purchase', { token, body: { planId: 'choice', cycle: 'monthly', nodeId: 'random', ...extra } });
+
+    const none = await buy({});
+    assert.equal(none.status, 400);
+    assert.match(none.body.error, /Choose an egg/);
+    const notOffered = await buy({ eggId: 99 });
+    assert.equal(notOffered.status, 400);
+    assert.match(notOffered.body.error, /not offered on this plan/);
+
+    const bought = await buy({ eggId: 6 });
+    assert.equal(bought.status, 201);
+    assert.equal(bought.body.subscription.egg.eggName, 'Rust');
+    assert.equal(bought.body.subscription.egg.dockerImage, 'rust:latest');
+
+    await payInvoice(bought.body.subscription.openInvoice.number, token);
+    const server = panel.calls.filter((c) => c[0] === 'createServer').at(-1);
+    assert.equal(server[4], 6, 'the server uses the egg the customer chose');
+    assert.equal(server[5], 'rust:latest');
+  });
+
   test('the static panel is served with security headers and no path traversal', async () => {
     const res = await fetch(base + '/');
     assert.equal(res.status, 200);
@@ -457,6 +542,181 @@ describe('without a configured panel', () => {
     } finally {
       await new Promise((resolve) => server.close(resolve));
       db.close();
+    }
+  });
+});
+
+describe('staff, audit, overview, email, self-service and printable invoices', () => {
+  /** Starts an app with its own database and fake panel. The mailer records what it was asked to send. */
+  function startApp(mailer) {
+    const db = openDb(':memory:');
+    const panel = fakePanel();
+    const server = createServer(createApp({ db, ptero: panel, mailer }));
+    return new Promise((resolve) =>
+      server.listen(0, '127.0.0.1', () =>
+        resolve({ db, panel, server, base: `http://127.0.0.1:${server.address().port}` })
+      )
+    );
+  }
+
+  /** Sends a request as the browser does. Returns the parsed JSON, or the text for HTML pages. */
+  async function send(base, method, path, { token, body } = {}) {
+    const headers = {};
+    if (token) headers.Cookie = `rb_session=${token}`;
+    let payload;
+    if (method !== 'GET') {
+      headers['Content-Type'] = 'application/json';
+      payload = JSON.stringify(body ?? {});
+    }
+    const res = await fetch(base + path, { method, headers, body: payload });
+    const text = await res.text();
+    let parsed = text;
+    if ((res.headers.get('content-type') ?? '').includes('json')) parsed = text ? JSON.parse(text) : null;
+    const cookie = res.headers.get('set-cookie') ?? '';
+    const session = cookie.match(/rb_session=([a-f0-9]{64})/);
+    return { status: res.status, body: parsed, type: res.headers.get('content-type'), token: session ? session[1] : undefined };
+  }
+
+  const eggPlan = {
+    name: 'Basic',
+    monthlyCents: 1000,
+    yearlyCents: 10000,
+    memoryMb: 2048,
+    diskMb: 10240,
+    cpuPct: 100,
+    placement: 'random',
+    eggOptions: [
+      { eggId: 5, eggName: 'Minecraft', dockerImage: 'img:21', startup: 'java -jar server.jar' },
+      { eggId: 6, eggName: 'Rust', dockerImage: 'rust:latest', startup: './run' },
+    ],
+  };
+
+  test('a customer is emailed when an invoice is issued and when a top-up pays it; the server is set up with the chosen egg', async () => {
+    const sent = [];
+    const app = await startApp({ send: async (message) => { sent.push(message); } });
+    try {
+      const admin = await send(app.base, 'POST', '/api/setup', { body: { name: 'Owner', email: 'owner@example.com', password: 'owner-password-1' } });
+      const adminToken = admin.token;
+      const adminId = admin.body.user.id;
+      assert.equal((await send(app.base, 'POST', '/api/admin/plans', { token: adminToken, body: { ...eggPlan, id: 'basic' } })).status, 201);
+
+      const buyer = await send(app.base, 'POST', '/api/auth/register', { body: { name: 'Buyer', email: 'buyer@example.com', password: 'buyer-password-1' } });
+      const bought = await send(app.base, 'POST', '/api/subscription/purchase', { token: buyer.token, body: { planId: 'basic', cycle: 'monthly', eggId: 6 } });
+      assert.equal(bought.status, 201);
+      const invoiceNumber = bought.body.subscription.openInvoice.number;
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].to, 'buyer@example.com');
+      assert.match(sent[0].subject, /Invoice .* is due/);
+
+      // Support staff: read only.
+      const support = await send(app.base, 'POST', '/api/admin/staff', { token: adminToken, body: { name: 'Sam', email: 'support@example.com', password: 'support-password-1', role: 'support' } });
+      assert.equal(support.status, 201);
+      const supportToken = (await send(app.base, 'POST', '/api/auth/login', { body: { email: 'support@example.com', password: 'support-password-1' } })).token;
+      assert.equal((await send(app.base, 'GET', '/api/admin/customers', { token: supportToken })).status, 200);
+      assert.equal((await send(app.base, 'GET', '/api/admin/report', { token: supportToken })).status, 200);
+      assert.equal((await send(app.base, 'POST', '/api/admin/plans', { token: supportToken, body: { ...eggPlan, id: 'nope' } })).status, 403);
+      assert.equal((await send(app.base, 'POST', '/api/admin/staff', { token: supportToken, body: {} })).status, 403);
+
+      // The audit trail records the plan created by the admin, never a password.
+      const audit = await send(app.base, 'GET', '/api/admin/audit', { token: supportToken });
+      assert.equal(audit.status, 200);
+      assert.ok(audit.body.entries.some((e) => e.action === 'plan.create' && e.target === 'basic'));
+      assert.ok(!JSON.stringify(audit.body).includes('owner-password-1'));
+
+      // Overview numbers.
+      const report = (await send(app.base, 'GET', '/api/admin/report', { token: adminToken })).body.report;
+      assert.equal(report.overdueInvoices.count, 0);
+      assert.deepEqual(report.provisioningFailures, []);
+
+      // Admins cannot change their own role; a support account can be demoted to a customer.
+      assert.equal((await send(app.base, 'PUT', `/api/admin/staff/${adminId}`, { token: adminToken, body: { role: 'customer' } })).status, 400);
+      const supportId = support.body.staff.id;
+      assert.equal((await send(app.base, 'PUT', `/api/admin/staff/${supportId}`, { token: adminToken, body: { role: 'customer' } })).status, 200);
+      assert.equal((await send(app.base, 'GET', '/api/admin/customers', { token: supportToken })).status, 403);
+
+      // The invoice prints for its owner only.
+      const printed = await send(app.base, 'GET', `/api/invoices/${invoiceNumber}/print`, { token: buyer.token });
+      assert.equal(printed.status, 200);
+      assert.match(printed.type, /text\/html/);
+      assert.ok(printed.body.includes(invoiceNumber));
+      const stranger = await send(app.base, 'POST', '/api/auth/register', { body: { name: 'Other', email: 'other@example.com', password: 'other-password-1' } });
+      assert.equal((await send(app.base, 'GET', `/api/invoices/${invoiceNumber}/print`, { token: stranger.token })).status, 404);
+
+      // A top-up pays the invoice, and the customer is emailed about the payment.
+      assert.equal((await send(app.base, 'POST', '/api/admin/coupons', { token: adminToken, body: { code: 'TOPUP1', name: 'Top-up', kind: 'fixed', amount: bought.body.subscription.openInvoice.amountCents, target: 'balance' } })).status, 201);
+      assert.equal((await send(app.base, 'POST', '/api/coupons/redeem', { token: buyer.token, body: { code: 'TOPUP1' } })).status, 200);
+      assert.ok(sent.some((m) => m.subject === 'Payment received'));
+      assert.equal((await send(app.base, 'GET', '/api/admin/report', { token: adminToken })).body.report.receivedLast30Days.payments, 1);
+
+      // Self-service: switch egg, then reset the startup command to the egg's default on the panel.
+      const switched = await send(app.base, 'POST', '/api/subscription/egg', { token: buyer.token, body: { eggId: 5 } });
+      assert.equal(switched.status, 200);
+      assert.equal(switched.body.subscription.egg.eggId, 5);
+      assert.equal((await send(app.base, 'POST', '/api/subscription/egg', { token: buyer.token, body: { eggId: 99 } })).status, 400);
+      assert.equal((await send(app.base, 'POST', '/api/subscription/startup/reset', { token: buyer.token })).status, 200);
+      const updates = app.panel.calls.filter((c) => c[0] === 'updateStartup');
+      assert.equal(updates.length, 2);
+      assert.equal(updates[0][2], 5);
+      assert.equal(updates[1][4], 'java -jar server.jar');
+    } finally {
+      await new Promise((resolve) => app.server.close(resolve));
+      app.db.close();
+    }
+  });
+
+  test('a suspended server is kept for three days, then deleted; paying later creates a new server', async () => {
+    const app = await startApp(null);
+    const DAY = 24 * 60 * 60 * 1000;
+    try {
+      const admin = await send(app.base, 'POST', '/api/setup', { body: { name: 'Owner', email: 'owner@example.com', password: 'owner-password-1' } });
+      await send(app.base, 'POST', '/api/admin/plans', { token: admin.token, body: { ...eggPlan, id: 'basic' } });
+      const buyer = await send(app.base, 'POST', '/api/auth/register', { body: { name: 'Buyer', email: 'buyer@example.com', password: 'buyer-password-1' } });
+      const bought = await send(app.base, 'POST', '/api/subscription/purchase', { token: buyer.token, body: { planId: 'basic', cycle: 'monthly', eggId: 5 } });
+      await send(app.base, 'POST', '/api/admin/coupons', { token: admin.token, body: { code: 'PAY1', name: 'Top-up', kind: 'fixed', amount: bought.body.subscription.openInvoice.amountCents, target: 'balance' } });
+      assert.equal((await send(app.base, 'POST', '/api/coupons/redeem', { token: buyer.token, body: { code: 'PAY1' } })).status, 200);
+      const active = (await send(app.base, 'GET', '/api/subscription', { token: buyer.token })).body.subscription;
+      assert.equal(active.status, 'active');
+      assert.equal(active.server.provisioned, true);
+
+      // Renewal is due, the invoice goes unpaid, and the server is stopped after the due date.
+      const renewalAt = active.periodEnd + 60 * 60 * 1000;
+      await service.runRenewals(app.db, app.panel, renewalAt);
+      const due = (await send(app.base, 'GET', '/api/subscription', { token: buyer.token })).body.subscription;
+      const suspendAt = due.openInvoice.dueAt + 60 * 60 * 1000;
+      await service.runRenewals(app.db, app.panel, suspendAt);
+      const stopped = (await send(app.base, 'GET', '/api/subscription', { token: buyer.token })).body.subscription;
+      assert.equal(stopped.server.suspended, true);
+      assert.equal(stopped.server.deleteAt, suspendAt + 3 * DAY, 'the data is kept for three days from the suspension');
+
+      // Inside the three days nothing is deleted.
+      await service.runRenewals(app.db, app.panel, suspendAt + 2 * DAY);
+      assert.ok(!app.panel.calls.some((c) => c[0] === 'deleteServer'));
+      assert.equal((await send(app.base, 'GET', '/api/subscription', { token: buyer.token })).body.subscription.server.provisioned, true);
+
+      // After three days the server is deleted from the panel.
+      await service.runRenewals(app.db, app.panel, suspendAt + 3 * DAY + 60 * 1000);
+      assert.equal(app.panel.calls.filter((c) => c[0] === 'deleteServer').length, 1);
+      const gone = (await send(app.base, 'GET', '/api/subscription', { token: buyer.token })).body.subscription;
+      assert.equal(gone.server.provisioned, false);
+      assert.equal(gone.server.deleteAt, null);
+    } finally {
+      await new Promise((resolve) => app.server.close(resolve));
+      app.db.close();
+    }
+  });
+
+  test('a failing mailer never fails a purchase', async () => {
+    const app = await startApp({ send: async () => { throw new Error('SMTP is down'); } });
+    try {
+      const admin = await send(app.base, 'POST', '/api/setup', { body: { name: 'Owner', email: 'owner@example.com', password: 'owner-password-1' } });
+      await send(app.base, 'POST', '/api/admin/plans', { token: admin.token, body: { ...eggPlan, id: 'basic' } });
+      const buyer = await send(app.base, 'POST', '/api/auth/register', { body: { name: 'Buyer', email: 'buyer@example.com', password: 'buyer-password-1' } });
+      const bought = await send(app.base, 'POST', '/api/subscription/purchase', { token: buyer.token, body: { planId: 'basic', cycle: 'monthly', eggId: 5 } });
+      assert.equal(bought.status, 201);
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      await new Promise((resolve) => app.server.close(resolve));
+      app.db.close();
     }
   });
 });

@@ -1,5 +1,6 @@
 // Coupon administration (admins only). Customers redeem and apply coupons through billing.js.
-import { BillingError, requireAdmin, couponById, findCouponByCode } from './billing.js';
+import { BillingError, requireAdmin, requireStaff, couponById, findCouponByCode } from './billing.js';
+import { audit } from './audit.js';
 
 const CODE_PATTERN = /^[A-Za-z0-9_-]{3,32}$/;
 const KINDS = ['percent', 'fixed'];
@@ -132,7 +133,7 @@ function formatCoupon(row) {
 }
 
 export function listCoupons(db, actor) {
-  requireAdmin(actor);
+  requireStaff(actor);
   return db
     .prepare(
       `SELECT c.*, (SELECT COUNT(*) FROM coupon_redemptions r WHERE r.coupon_id = c.id) AS uses
@@ -153,6 +154,7 @@ export function createCoupon(db, actor, input, now = Date.now()) {
                @max_uses_per_user, @starts_at, @expires_at, @active, @created_at)`
     )
     .run({ ...row, created_at: now });
+  audit(db, actor, 'coupon.create', row.code, { kind: row.kind, target: row.target });
   return formatCoupon({ ...couponById(db, Number(result.lastInsertRowid)), uses: 0 });
 }
 
@@ -168,6 +170,7 @@ export function updateCoupon(db, actor, id, input) {
             max_uses_per_user = @max_uses_per_user, starts_at = @starts_at, expires_at = @expires_at, active = @active
       WHERE id = @id`
   ).run({ ...row, id: existing.id });
+  audit(db, actor, 'coupon.update', row.code, { kind: row.kind, active: row.active });
   return listCoupons(db, actor).find((c) => c.id === existing.id);
 }
 
@@ -181,4 +184,5 @@ export function deleteCoupon(db, actor, id) {
     throw new BillingError(409, `This coupon has been used ${n} time${n === 1 ? '' : 's'}. Turn it off instead of deleting it.`);
   }
   db.prepare('DELETE FROM coupons WHERE id = ?').run(existing.id);
+  audit(db, actor, 'coupon.delete', existing.code);
 }

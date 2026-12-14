@@ -18,6 +18,13 @@ const state = {
   editingPlanId: null,
   adminInvoices: [],
   customers: [],
+  eggs: [],
+  eggsError: null,
+  eggChoice: {}, // plan ID -> the egg the customer picked on the account page
+  report: null, // admin overview numbers
+  audit: [], // recent admin changes
+  staffList: [], // staff accounts
+  adminSection: 'overview',
   tempPassword: null,
   nodes: [],
   nodesError: null,
@@ -67,7 +74,9 @@ async function api(method, path, body) {
   });
   if (res.status === 204) return null;
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/register') {
+  // 401 from these means a wrong password or code, not an expired session.
+  const credentialCheck = ['/api/auth/login', '/api/auth/register', '/api/auth/login/verify', '/api/account/2fa/disable', '/api/account/2fa/recovery-codes'];
+  if (res.status === 401 && !credentialCheck.includes(path)) {
     signOut(false);
     throw new Error('Your session has expired. Please sign in again.');
   }
@@ -112,8 +121,8 @@ async function loadPanel() {
       api('GET', '/api/subscription'),
       api('GET', '/api/invoices'),
     ]);
-    if (PAGE === 'admin' && !me.user.isAdmin) return goTo('account.html');
-    if (PAGE === 'account' && me.user.isAdmin) return goTo('admin.html');
+    if (PAGE === 'admin' && !isStaff(me.user)) return goTo('account.html');
+    if (PAGE === 'account' && isStaff(me.user)) return goTo('admin.html');
     Object.assign(state, {
       view: 'dashboard',
       signedIn: true,
@@ -131,10 +140,23 @@ async function loadPanel() {
       state.nodes = [];
       state.nodesError = err.message;
     }
-    if (state.user.isAdmin) {
+    if (isStaff(state.user) && !state.user.twoFactorRequired) {
+      const fromHash = location.hash.slice(1);
+      if (ADMIN_SECTIONS.some(([key]) => key === fromHash)) state.adminSection = fromHash;
+      state.report = (await api('GET', '/api/admin/report')).report;
+      state.audit = (await api('GET', '/api/admin/audit')).entries;
+      state.staffList = (await api('GET', '/api/admin/staff')).staff;
       state.adminInvoices = (await api('GET', '/api/admin/invoices')).invoices;
       state.adminCoupons = (await api('GET', '/api/admin/coupons')).coupons;
       state.customers = (await api('GET', '/api/admin/customers')).customers;
+      state.settings = await api('GET', '/api/admin/settings');
+      try {
+        state.eggs = (await api('GET', '/api/admin/eggs')).eggs;
+        state.eggsError = null;
+      } catch (err) {
+        state.eggs = [];
+        state.eggsError = err.message;
+      }
     }
     if (state.subscription) state.cycle = state.subscription.cycle;
   } catch (err) {
@@ -180,7 +202,28 @@ async function enterPanel() {
   const { user } = await api('GET', '/api/me');
   const next = new URLSearchParams(location.search).get('next');
   const safe = next && /^[a-z-]+\.html$/.test(next) ? next : null;
-  goTo(safe ?? (user.isAdmin ? 'admin.html' : 'account.html'));
+  goTo(safe ?? (isStaff(user) ? 'admin.html' : 'account.html'));
+}
+
+/** First sign-in step: the password. Moves to the code step when two-factor sign-in is on. */
+async function signIn(data) {
+  if (state.busy) return;
+  state.busy = true;
+  try {
+    const result = await api('POST', '/api/auth/login', { email: data.email, password: data.password });
+    if (result.needsCode) {
+      state.busy = false;
+      state.challenge = result.challenge;
+      state.view = 'login-code';
+      return render();
+    }
+    toast('Signed in.', 'success');
+    return await enterPanel();
+  } catch (err) {
+    toast(err.message, 'error');
+    state.busy = false;
+  }
+  return undefined;
 }
 
 async function authenticate(request, message) {
@@ -221,6 +264,7 @@ function render() {
   else if (state.view === 'loading') app.innerHTML = '<main class="login"><p class="muted">Loading…</p></main>';
   else if (state.view === 'setup') app.innerHTML = setupView();
   else if (state.view === 'login') app.innerHTML = loginView();
+  else if (state.view === 'login-code') app.innerHTML = loginCodeView();
   else if (state.view === 'register') app.innerHTML = registerView();
   else app.innerHTML = dashboardView();
 }
@@ -251,6 +295,20 @@ function loginView() {
         <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
         <button class="btn primary block" type="submit">Sign in</button>
         <p class="muted small center">New customer? <a href="#" data-action="show-register">Create an account</a></p>
+      </form>
+    </main>`;
+}
+
+function loginCodeView() {
+  return `
+    <main class="login">
+      <form class="card login-card" data-form="login-code">
+        <div class="brand">Reviactyl</div>
+        <h1>Enter your code</h1>
+        <p class="muted small">Enter the 6-digit code from your authenticator app. You can also use one of your recovery codes.</p>
+        <label>Code<input name="code" inputmode="text" autocomplete="one-time-code" required maxlength="20"></label>
+        <button class="btn primary block" type="submit">Continue</button>
+        <p class="muted small center"><a href="#" data-action="show-login">Start over</a></p>
       </form>
     </main>`;
 }
@@ -411,8 +469,19 @@ function plansPageView() {
     ${SITE_FOOTER}`;
 }
 
+/** Shown to admin and support accounts that must turn on two-factor sign-in before the admin area opens. */
+function twoFactorGateView() {
+  const enabledNow = Boolean(state.newRecoveryCodes);
+  return `
+    <section class="card span-2">
+      <h2>${enabledNow ? 'Two-factor sign-in is on' : 'Two-factor sign-in is required'}</h2>
+      <p class="muted small">${enabledNow ? 'Save the recovery codes below, then the admin area opens.' : 'Your administrator requires two-factor sign-in for admin and support accounts. Turn it on below to open the admin area.'}</p>
+    </section>
+    <section class="card span-2">${securityView()}</section>`;
+}
+
 function dashboardView() {
-  const admin = state.user.isAdmin;
+  const admin = isStaff(state.user);
   return `
     <header class="topbar">
       <div>
@@ -420,13 +489,13 @@ function dashboardView() {
         <h1>${admin ? 'Plan administration' : 'Billing'}</h1>
       </div>
       <div class="topbar-right">
-        <span class="muted">${esc(state.user.email)}${admin ? ' · admin' : ''}</span>
+        <span class="muted">${esc(state.user.email)}${admin ? (state.user.isAdmin ? ' · admin' : ' · support') : ''}</span>
         <a class="btn ghost" href="plans.html">Plans</a>
         <button class="btn ghost" data-action="signout">Sign out</button>
       </div>
     </header>
     <main class="grid">
-      ${admin ? adminView() : customerView()}
+      ${admin ? (state.user.twoFactorRequired || state.newRecoveryCodes ? twoFactorGateView() : adminView()) : customerView()}
     </main>`;
 }
 
@@ -436,7 +505,59 @@ function customerView() {
     ${invoiceBannerView()}
     ${walletView()}
     ${plansView()}
+    <section class="card span-2">${securityView()}</section>
     <section class="card span-2">${invoicesView()}</section>`;
+}
+
+/** Two-factor sign-in: turn on with an authenticator app, recovery codes, turn off. */
+function securityView() {
+  const on = Boolean(state.user.totpEnabled);
+  const codes = state.newRecoveryCodes;
+  const setup = state.twoFactorSetup;
+
+  if (codes) {
+    return `
+      <h2>Save your recovery codes</h2>
+      <p class="muted small">Each code signs you in once if you lose your phone. They are shown only now. Store them somewhere safe.</p>
+      <ul class="recovery-codes">${codes.map((c) => `<li>${esc(c)}</li>`).join('')}</ul>
+      <button class="btn primary" type="button" data-action="codes-saved">I saved them</button>`;
+  }
+
+  if (on) {
+    return `
+      <div class="section-head"><div><h2>Two-factor sign-in</h2><p class="muted small">On. Signing in asks for a code from your authenticator app.</p></div><span class="badge ok">On</span></div>
+      <div class="twofactor-forms">
+        <form class="stack-form" data-form="twofactor-codes">
+          <h3>New recovery codes</h3>
+          <p class="muted small">This replaces your old recovery codes.</p>
+          <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+          <label>Current code<input name="code" inputmode="text" autocomplete="one-time-code" required maxlength="20"></label>
+          <button class="btn" type="submit">Create new codes</button>
+        </form>
+        <form class="stack-form" data-form="twofactor-disable">
+          <h3>Turn off</h3>
+          <p class="muted small">Signing in will then need only your password.</p>
+          <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+          <label>Current code<input name="code" inputmode="text" autocomplete="one-time-code" required maxlength="20"></label>
+          <button class="btn danger-ghost" type="submit">Turn off two-factor sign-in</button>
+        </form>
+      </div>`;
+  }
+
+  if (setup) {
+    return `
+      <div class="section-head"><div><h2>Set up two-factor sign-in</h2><p class="muted small">Add this account to an authenticator app (Google Authenticator, Aegis, 1Password and similar). Enter the secret, or open the link on your phone.</p></div></div>
+      <p>Secret: <code class="secret">${esc(setup.secret)}</code></p>
+      <p><a class="btn small" href="${esc(setup.uri)}">Open in authenticator app</a></p>
+      <form class="stack-form" data-form="twofactor-enable">
+        <label>Code from the app<input name="code" inputmode="numeric" autocomplete="one-time-code" required pattern="[0-9]{6}" maxlength="6"></label>
+        <button class="btn primary" type="submit">Turn on two-factor sign-in</button>
+      </form>`;
+  }
+
+  return `
+    <div class="section-head"><div><h2>Two-factor sign-in</h2><p class="muted small">Protect your billing account with a code from an authenticator app. It is optional.</p></div><span class="badge muted">Off</span></div>
+    <button class="btn" type="button" data-action="twofactor-start">Set up two-factor sign-in</button>`;
 }
 
 function subscriptionCardView() {
@@ -461,8 +582,12 @@ function subscriptionCardView() {
       : `<span class="muted">Server ready${sub.server.identifier ? ` · ID ${esc(sub.server.identifier)}` : ''}.</span>`;
 
   const errorLine = sub.server.error
-    ? `<div class="notice warn">The panel reported a problem: ${esc(sub.server.error)}. It will be retried automatically.</div>`
+    ? `<div class="notice warn">${esc(sub.server.error)}</div>`
     : '';
+  const suspendedLine =
+    sub.server.suspended && sub.server.deleteAt
+      ? `<div class="notice warn">Your server is suspended. Its data is kept until ${shortDate(sub.server.deleteAt)}; after that the server is deleted. Pay the invoice before then to restore it with its data.</div>`
+      : '';
   const pending = sub.pending
     ? `<div class="notice">${sub.pending.kind === 'upgrade'
         ? `Upgrade to <strong>${esc(sub.pending.plan.name)}</strong> applies once its invoice is paid.`
@@ -494,11 +619,29 @@ function subscriptionCardView() {
         </div>
         <div class="muted">${money(sub.priceCents)} ${cycleUnit(sub.cycle)} · ${period}</div>
         ${sub.coupon ? `<div class="small muted">Coupon ${esc(sub.coupon.code)}: ${couponTerms(sub.coupon)}</div>` : ''}
-        <div class="small" style="margin-top:8px">${serverLine}</div>
-        ${errorLine}${pending}${ending}
+        <div class="small" style="margin-top:8px">${serverLine}${
+          sub.server.panelUrl ? ` · <a href="${esc(sub.server.panelUrl)}" target="_blank" rel="noopener">Open in the panel</a>` : ''
+        }</div>
+        ${sub.egg ? `<div class="small muted">Egg: ${esc(sub.egg.eggName || `Egg ${sub.egg.eggId}`)}</div>` : ''}
+        ${errorLine}${suspendedLine}${pending}${ending}
+        ${sub.status === 'active' && sub.plan.eggChoices?.length ? eggSwitchView(sub) : ''}
       </div>
       <div class="actions">${action}</div>
     </section>`;
+}
+
+/** Lets the customer switch to another egg offered on the plan, and reset the startup command. */
+function eggSwitchView(sub) {
+  const current = sub.egg?.eggId;
+  const options = sub.plan.eggChoices
+    .map((c) => `<option value="${c.eggId}" ${c.eggId === current ? 'selected' : ''}>${esc(c.eggName || `Egg ${c.eggId}`)}</option>`)
+    .join('');
+  return `
+    <form class="inline-form" data-form="switch-egg" style="margin-top:10px">
+      <label>Change egg<select name="eggId">${options}</select></label>
+      <button class="btn small" type="submit">Switch egg</button>
+      ${sub.server.provisioned ? `<button class="btn small" type="button" data-action="reset-startup">Reset startup command</button>` : ''}
+    </form>`;
 }
 
 function invoiceBannerView() {
@@ -559,6 +702,7 @@ function plansView() {
             ${plan.statusText ? `<span class="badge ${STATUS_BADGE[plan.status]}">${esc(cap(plan.statusText))}</span>` : ''}
           </div>
           <div class="price">${price == null ? '<span class="muted">Not offered</span>' : `${money(price)}<span class="muted"> / ${CYCLE_SHORT[cycle]}</span>`}</div>
+          ${eggPickerView(plan)}
           <ul>
             <li>${(plan.memoryMb / 1024).toFixed(plan.memoryMb % 1024 ? 1 : 0)} GB memory</li>
             <li>${(plan.diskMb / 1024).toFixed(plan.diskMb % 1024 ? 1 : 0)} GB disk</li>
@@ -605,42 +749,249 @@ function invoicesView() {
                 : ''
             }</td>
             <td><span class="badge ${{ paid: 'ok', open: 'warn', void: 'muted' }[i.status]}">${esc(i.status)}</span></td>
+            <td class="right"><a class="small" href="/api/invoices/${esc(i.number)}/print" target="_blank" rel="noopener">Print</a></td>
           </tr>`
         )
         .join('')
-    : `<tr><td colspan="5" class="muted center">No invoices yet.</td></tr>`;
+    : `<tr><td colspan="6" class="muted center">No invoices yet.</td></tr>`;
 
   return `
     <div class="section-head"><h2>Invoices</h2></div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Number</th><th>Description</th><th>Issued</th><th>Amount</th><th>Status</th></tr></thead>
+        <thead><tr><th>Number</th><th>Description</th><th>Issued</th><th>Amount</th><th>Status</th><th></th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>`;
 }
 
+/** The admin area is split into sections, each with its own address (admin.html#plans and so on). */
+const ADMIN_SECTIONS = [
+  ['overview', 'Overview'],
+  ['plans', 'Plans & pricing'],
+  ['invoices', 'Unpaid invoices'],
+  ['coupons', 'Coupons'],
+  ['customers', 'Customers'],
+  ['staff', 'Staff'],
+  ['audit', 'Audit trail'],
+  ['settings', 'Settings'],
+];
+
 function adminView() {
+  const readOnly = !canEdit();
+  const section = state.adminSection;
+  const badges = {
+    overview: state.report?.provisioningFailures.length ?? 0,
+    invoices: state.adminInvoices.length,
+  };
+  const nav = ADMIN_SECTIONS.map(([key, label]) => {
+    const count = badges[key] ?? 0;
+    return `<button type="button" data-action="admin-section" data-section="${key}" ${key === section ? 'aria-current="page"' : ''}>
+        <span>${esc(label)}</span>${count ? `<span class="count">${count}</span>` : ''}
+      </button>`;
+  }).join('');
+
+  const body = {
+    overview: () => overviewView(),
+    plans: () => `
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <h2>Plans &amp; pricing</h2>
+            <p class="muted small">Plans marked Frozen, Sold out or Not available stay visible to customers but cannot be bought. Existing customers are not affected. Plans in use can't be deleted; change their status instead.</p>
+          </div>
+        </div>
+        ${planTableView()}
+        ${readOnly ? '' : planFormView()}
+      </section>`,
+    invoices: () => `<section class="card">${adminInvoicesView()}</section>`,
+    coupons: () => `
+      <section class="card">
+        ${couponsAdminView()}
+        ${readOnly ? '' : couponFormView()}
+      </section>`,
+    customers: () => `${tempPasswordView()}<section class="card">${customersView()}</section>`,
+    staff: () => `<section class="card">${staffView()}</section>`,
+    audit: () => `<section class="card">${auditView()}</section>`,
+    settings: () => settingsView(),
+  }[section]();
+
   return `
-    ${tempPasswordView()}
-    <section class="card span-2">
-      <div class="section-head">
-        <div>
-          <h2>Plan catalogue</h2>
-          <p class="muted small">Plans marked Frozen, Sold out or Not available stay visible to customers but cannot be bought. Existing customers are not affected. Plans in use can't be deleted; change their status instead.</p>
+    ${readOnly ? readOnlyBannerView() : ''}
+    <div class="admin-layout span-2">
+      <nav class="admin-nav" aria-label="Admin sections">${nav}</nav>
+      <div class="admin-main">${body}</div>
+    </div>`;
+}
+
+function readOnlyBannerView() {
+  return `
+    <section class="card span-2 banner">
+      <div>
+        <strong>Read-only access</strong>
+        <div class="muted small">You have support access. You can see customers, plans, invoices and the audit trail, but cannot change them. Ask an administrator for changes.</div>
+      </div>
+    </section>`;
+}
+
+/** Numbers for the last 30 days and the current state, with a retry for servers that failed on the panel. */
+function overviewView() {
+  const r = state.report;
+  if (!r) return '';
+  const active = r.activeByPlan.length
+    ? r.activeByPlan.map((a) => `${esc(a.planId)} · ${esc(a.cycle)}: <strong>${a.count}</strong>`).join('<br>')
+    : '<span class="muted">None yet.</span>';
+  const failures = r.provisioningFailures.length
+    ? r.provisioningFailures
+        .map(
+          (f) => `
+          <tr>
+            <td>${esc(f.email)}</td>
+            <td>${esc(f.planId)}</td>
+            <td class="small">${esc(f.error)}</td>
+            <td class="right">${canEdit() ? `<button class="btn small" data-action="retry-provision" data-id="${f.subscriptionId}">Try again</button>` : ''}</td>
+          </tr>`
+        )
+        .join('')
+    : `<tr><td colspan="4" class="muted center">No servers with panel problems.</td></tr>`;
+
+  return `
+    <section class="card">
+      <div class="section-head"><div><h2>Overview</h2><p class="muted small">Money received in the last 30 days, and the current state.</p></div></div>
+      <div class="stat-grid">
+        <div class="stat">
+          <div class="label">Received, last 30 days</div>
+          <div class="stat-value">${money(r.receivedLast30Days.cents)}</div>
+          <div class="muted small">${r.receivedLast30Days.payments} payment${r.receivedLast30Days.payments === 1 ? '' : 's'}</div>
+        </div>
+        <div class="stat">
+          <div class="label">Overdue invoices</div>
+          <div class="stat-value">${r.overdueInvoices.count}</div>
+          <div class="muted small">${money(r.overdueInvoices.cents)} unpaid</div>
+        </div>
+        <div class="stat">
+          <div class="label">Active plans</div>
+          <div class="small" style="margin-top:6px">${active}</div>
+        </div>
+        <div class="stat">
+          <div class="label">Panel problems</div>
+          <div class="stat-value">${r.provisioningFailures.length}</div>
         </div>
       </div>
-      ${adminInvoicesView()}
-      ${planTableView()}
-      ${planFormView()}
-    </section>
-    <section class="card span-2">
-      ${couponsAdminView()}
-      ${couponFormView()}
-    </section>
-    <section class="card span-2">
-      ${customersView()}
+      <h3 style="margin-top:22px">Servers with panel problems</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Customer</th><th>Plan</th><th>Error</th><th></th></tr></thead>
+          <tbody>${failures}</tbody>
+        </table>
+      </div>
     </section>`;
+}
+
+/** Staff accounts. Admins can add them and change their roles; support staff only see the list. */
+function staffView() {
+  const rows = state.staffList.length
+    ? state.staffList
+        .map(
+          (s) => `
+          <tr>
+            <td><strong>${esc(s.email)}</strong><div class="muted small">${esc(s.name)}</div></td>
+            <td><span class="badge ${s.role === 'admin' ? 'ok' : 'muted'}">${esc(s.role)}</span></td>
+            <td class="right actions">${canEdit() && s.totpEnabled && s.id !== state.user.id ? `<button class="btn small" data-action="reset-2fa" data-id="${s.id}" data-email="${esc(s.email)}">Reset 2FA</button>` : ''}${canEdit() && s.id !== state.user.id ? roleButtons(s) : ''}</td>
+          </tr>`
+        )
+        .join('')
+    : `<tr><td colspan="3" class="muted center">No staff accounts yet.</td></tr>`;
+  const form = canEdit()
+    ? `
+    <form class="plan-form" data-form="staff">
+      <h3>Add a staff account</h3>
+      <div class="form-grid">
+        <label>Name<input name="name" maxlength="80" required></label>
+        <label>Email<input name="email" type="email" required></label>
+        <label>Temporary password (at least 10 characters)<input name="password" type="password" minlength="10" maxlength="200" required></label>
+        <label>Role<select name="role"><option value="support">Support (read only)</option><option value="admin">Admin (full access)</option></select></label>
+      </div>
+      <div class="actions"><button class="btn primary" type="submit">Add staff account</button></div>
+    </form>`
+    : '';
+  return `
+    <div class="section-head">
+      <div>
+        <h2>Staff</h2>
+        <p class="muted small">Support staff can see the admin area but change nothing. Admins can do everything, including adding staff. Give new staff a temporary password and ask them to keep it private.</p>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Account</th><th>Role</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    ${form}`;
+}
+
+function roleButtons(s) {
+  return s.role === 'support'
+    ? `<button class="btn small" data-action="staff-role" data-id="${s.id}" data-role="admin">Make admin</button>
+       <button class="btn small danger-ghost" data-action="staff-role" data-id="${s.id}" data-role="customer">Remove access</button>`
+    : `<button class="btn small" data-action="staff-role" data-id="${s.id}" data-role="support">Make support</button>`;
+}
+
+/** The most recent administrator changes. Passwords are never recorded. */
+function settingsView() {
+  const { settings, backups: b } = state.settings;
+  const readOnly = !canEdit();
+  const last = b.lastAt ? new Date(b.lastAt).toLocaleString() : 'never';
+  return `
+    <section class="card">
+      <div class="section-head">
+        <div>
+          <h2>Security</h2>
+          <p class="muted small">Applies to every admin and support account.</p>
+        </div>
+      </div>
+      <form class="stack-form" data-form="settings">
+        <label class="check"><input type="checkbox" name="require2faForStaff" ${settings.require2faForStaff ? 'checked' : ''} ${readOnly ? 'disabled' : ''}> Require two-factor sign-in for admin and support accounts</label>
+        <p class="muted small">An account without it can still sign in, but the admin area stays locked until it turns two-factor sign-in on from its account page.</p>
+        ${readOnly ? '' : '<div class="actions"><button class="btn primary" type="submit">Save</button></div>'}
+      </form>
+    </section>
+    <section class="card">
+      <div class="section-head">
+        <div>
+          <h2>Backups</h2>
+          <p class="muted small">A copy of the database is made every ${b.everyHours} hours and the newest ${b.keep} are kept, in the data folder on the server. Copy them somewhere else as well.</p>
+        </div>
+      </div>
+      <p>Last backup: <strong>${esc(last)}</strong> · ${b.count} kept</p>
+      ${b.enabled ? '' : '<p class="muted small">Backups are turned off on this server (BACKUPS_ENABLED=false).</p>'}
+      ${readOnly || !b.enabled ? '' : '<div class="actions"><button class="btn" type="button" data-action="backup-now">Back up now</button></div>'}
+    </section>`;
+}
+
+function auditView() {
+  const rows = state.audit.length
+    ? state.audit
+        .map(
+          (e) => `
+          <tr>
+            <td class="small muted">${shortDate(e.created_at)}</td>
+            <td class="small">${esc(e.actor_email)}</td>
+            <td>${esc(e.action)}</td>
+            <td class="small">${esc(e.target ?? '')}</td>
+          </tr>`
+        )
+        .join('')
+    : `<tr><td colspan="4" class="muted center">No changes recorded yet.</td></tr>`;
+  return `
+    <div class="section-head"><div><h2>Audit trail</h2><p class="muted small">Who changed what, most recent first.</p></div></div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>When</th><th>Who</th><th>Action</th><th>Target</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
 }
 
 /** Shown once after a password reset, so the administrator can pass the password on. */
@@ -663,10 +1014,10 @@ function customersView() {
         .map(
           (c) => `
           <tr>
-            <td><strong>${esc(c.email)}</strong><div class="muted small">${esc(c.name)}</div></td>
+            <td><strong>${esc(c.email)}</strong><div class="muted small">${esc(c.name)}${c.totpEnabled ? ' · 2FA on' : ''}</div></td>
             <td>${money(c.balanceCents)}</td>
             <td>${shortDate(c.createdAt)}</td>
-            <td class="right"><button class="btn small" data-action="reset-password" data-id="${c.id}" data-email="${esc(c.email)}">Reset password</button></td>
+            <td class="right">${canEdit() ? `${c.totpEnabled ? `<button class="btn small" data-action="reset-2fa" data-id="${c.id}" data-email="${esc(c.email)}">Reset 2FA</button> ` : ''}<button class="btn small" data-action="reset-password" data-id="${c.id}" data-email="${esc(c.email)}">Reset password</button>` : ''}</td>
           </tr>`
         )
         .join('')
@@ -727,10 +1078,10 @@ function planTableView() {
         <td><span class="badge ${STATUS_BADGE[p.status]}">${esc(cap(p.statusText ?? 'Active'))}</span></td>
         <td>${p.weeklyCents == null ? 'weekly: not offered' : `${money(p.weeklyCents)} / wk`} · ${money(p.monthlyCents)} / mo · ${money(p.yearlyCents)} / yr</td>
         <td>${p.memoryMb} MB · ${p.diskMb} MB · ${p.cpuPct}% CPU</td>
-        <td class="small muted">egg ${p.ptero.eggId} · ${placementText(p)}</td>
+        <td class="small muted wrap-cell">${esc(p.eggChoices.map((e) => e.eggName || `egg ${e.eggId}`).join(', '))} · ${placementText(p)}</td>
         <td class="right actions">
-          <button class="btn small" data-action="edit-plan" data-id="${esc(p.id)}">Edit</button>
-          <button class="btn small danger-ghost" data-action="delete-plan" data-id="${esc(p.id)}">Delete</button>
+          ${canEdit() ? `<button class="btn small" data-action="edit-plan" data-id="${esc(p.id)}">Edit</button>
+          <button class="btn small danger-ghost" data-action="delete-plan" data-id="${esc(p.id)}">Delete</button>` : ''}
         </td>
       </tr>`
     )
@@ -742,6 +1093,54 @@ function planTableView() {
         <thead><tr><th>Plan</th><th>Status</th><th>Prices</th><th>Limits</th><th>Panel</th><th></th></tr></thead>
         <tbody>${rows || `<tr><td colspan="6" class="muted center">No plans yet. Create the first one below.</td></tr>`}</tbody>
       </table>
+    </div>`;
+}
+
+/** Docker images an egg can run, as options. The current value stays selected when it is still offered. */
+function imageOptions(egg, current) {
+  if (!egg) return '<option value="">Choose an egg first</option>';
+  const entries = Object.entries(egg.dockerImages ?? {});
+  if (entries.length === 0 && egg.defaultImage) entries.push(['Default', egg.defaultImage]);
+  if (entries.length === 0) return '<option value="">This egg has no Docker image</option>';
+  const selected = entries.some(([, image]) => image === current) ? current : entries[0][1];
+  return entries
+    .map(([label, image]) => `<option value="${esc(image)}" ${image === selected ? 'selected' : ''}>${esc(label)} · ${esc(image)}</option>`)
+    .join('');
+}
+
+/** Full admins and support staff both use the admin area; only full admins can change things there. */
+const isStaff = (user) => Boolean(user?.isAdmin || user?.isSupport);
+const canEdit = () => state.user?.isAdmin === true;
+
+/** Egg choices from the panel. An egg a plan already uses but the panel no longer lists is kept, so it is not lost on save. */
+function eggOptions(selectedId) {
+  if (state.eggs.length === 0) {
+    const reason = state.eggsError ? 'Panel unavailable' : 'No eggs on the panel';
+    return `<option value="">${esc(reason)}</option>`;
+  }
+  const listed = state.eggs.some((e) => String(e.id) === String(selectedId));
+  const unlisted =
+    selectedId != null && !listed ? `<option value="${esc(selectedId)}" selected>Egg ${esc(selectedId)} (not listed by the panel)</option>` : '';
+  return (
+    unlisted +
+    state.eggs
+      .map((egg) => `<option value="${egg.id}" ${String(egg.id) === String(selectedId) ? 'selected' : ''}>${esc(egg.nest)} · ${esc(egg.name)}</option>`)
+      .join('')
+  );
+}
+
+/** One egg a customer can choose on the plan: the egg, its Docker image and startup command. */
+function eggRowHtml(option) {
+  const eggId = option ? option.eggId : state.eggs[0]?.id;
+  const egg = state.eggs.find((e) => String(e.id) === String(eggId)) ?? null;
+  const image = option ? option.dockerImage : egg?.defaultImage ?? null;
+  const startup = option ? option.startup : egg?.startup ?? '';
+  return `
+    <div class="egg-row" data-egg-row>
+      <label>Egg<select name="eggId" data-role="egg" ${state.eggs.length ? '' : 'disabled'}>${eggOptions(eggId)}</select></label>
+      <label>Docker image<select name="eggImage" ${egg ? '' : 'disabled'}>${imageOptions(egg, image)}</select></label>
+      <label class="egg-row-wide">Startup command<input name="eggStartup" value="${esc(startup)}" maxlength="2000" required></label>
+      <button class="btn small danger-ghost" type="button" data-action="remove-egg-row">Remove</button>
     </div>`;
 }
 
@@ -759,14 +1158,19 @@ function planFormView() {
     .map(([val, label]) => `<option value="${val}" ${plan?.status === val || (!plan && val === 'active') ? 'selected' : ''}>${label}</option>`)
     .join('');
 
+  // Editing shows the plan's egg list; a new plan starts with one row for the first egg.
+  const eggRows = (plan ? plan.eggOptions ?? [] : [null]).map(eggRowHtml).join('');
+
   return `
     <form class="plan-form" data-form="plan" data-mode="${plan ? 'edit' : 'create'}" data-plan-id="${plan ? esc(plan.id) : ''}">
       <div class="section-head">
-        <h3>${plan ? `Edit ${esc(plan.name)}` : 'New plan'}</h3>
+        <div>
+          <h3>${plan ? `Edit ${esc(plan.name)}` : 'New plan'}</h3>
+          <p class="muted small">${plan ? `Plan ID ${esc(plan.id)}` : 'The plan ID is made from the name.'}</p>
+        </div>
         ${plan ? `<button class="btn small" type="button" data-action="cancel-edit">Cancel editing</button>` : ''}
       </div>
       <div class="form-grid">
-        <label>Plan ID<input name="id" value="${v(plan?.id)}" placeholder="e.g. team" ${plan ? 'disabled' : 'required'} pattern="[a-z0-9][a-z0-9-]{1,31}" title="Lowercase letters, digits and dashes"></label>
         <label>Name<input name="name" value="${v(plan?.name)}" maxlength="40" required></label>
         <label>Status<select name="status">${statusOptions}</select></label>
         <label>Weekly price (USD, empty = not offered weekly)<input name="weeklyPrice" type="number" min="0" step="0.01" value="${dollars(plan?.weeklyCents)}"></label>
@@ -775,19 +1179,44 @@ function planFormView() {
         <label>Memory (MB)<input name="memoryMb" type="number" min="128" step="1" value="${v(plan?.memoryMb)}" required></label>
         <label>Disk (MB)<input name="diskMb" type="number" min="512" step="1" value="${v(plan?.diskMb)}" required></label>
         <label>CPU (%)<input name="cpuPct" type="number" min="10" step="1" value="${v(plan?.cpuPct)}" required></label>
-        <label>Egg ID<input name="pteroEggId" type="number" min="1" step="1" value="${v(plan?.ptero.eggId)}" required></label>
         <label>Placement<select name="placement">${placementOptions(plan)}</select></label>
         <label>Display order<input name="sortOrder" type="number" min="-1000" max="1000" step="1" value="${v(plan?.sortOrder, '0')}"></label>
       </div>
-      <div class="form-grid">
-        <label>Docker image<input name="pteroDockerImage" value="${v(plan?.ptero.dockerImage)}" maxlength="200" required></label>
-        <label>Startup command<input name="pteroStartup" value="${v(plan?.ptero.startup)}" maxlength="2000" required></label>
+      ${
+        state.eggsError
+          ? `<div class="notice warn">The eggs could not be loaded from the panel: ${esc(state.eggsError)}. Check the panel settings and the API key's Nests read permission.</div>`
+          : ''
+      }
+      <div class="egg-block">
+        <div class="egg-block-head"><strong>Eggs customers can choose from</strong></div>
+        <div class="egg-list" data-egg-list>${eggRows}</div>
+        <button class="btn small" type="button" data-action="add-egg-row" ${state.eggs.length ? '' : 'disabled'}>Add another egg</button>
+        <p class="muted small">The customer picks one of these when they buy. Each egg has its own Docker image; the startup command is filled in from the egg and can be changed for this plan.</p>
       </div>
       <label>Features (one per line)<textarea name="features" rows="4" maxlength="2000">${features}</textarea></label>
       <div class="actions">
-        <button class="btn primary" type="submit">${plan ? 'Save changes' : 'Create plan'}</button>
+        <button class="btn primary" type="submit" ${state.eggs.length ? '' : 'disabled'}>${plan ? 'Save changes' : 'Create plan'}</button>
       </div>
     </form>`;
+}
+
+/** The egg a customer has picked for a plan, or the plan's first egg. Undefined for plans with no egg choice. */
+function eggChoiceFor(planId) {
+  const plan = state.plans.find((p) => p.id === planId);
+  if (!plan?.eggChoices?.length) return undefined;
+  return state.eggChoice[planId] ?? plan.eggChoices[0].eggId;
+}
+
+/** Egg picker on a plan card. A plan with one egg just names it. */
+function eggPickerView(plan) {
+  const choices = plan.eggChoices ?? [];
+  if (choices.length === 0) return '';
+  if (choices.length === 1) return `<p class="egg-line muted small">Egg: <strong>${esc(choices[0].eggName || `Egg ${choices[0].eggId}`)}</strong></p>`;
+  const selected = String(eggChoiceFor(plan.id));
+  const options = choices
+    .map((c) => `<option value="${c.eggId}" ${String(c.eggId) === selected ? 'selected' : ''}>${esc(c.eggName || `Egg ${c.eggId}`)}</option>`)
+    .join('');
+  return `<label class="egg-pick">Egg<select data-role="egg-choice" data-plan="${esc(plan.id)}">${options}</select></label>`;
 }
 
 /** The node value sent with a purchase: only customer-choice plans take the customer's pick. */
@@ -993,9 +1422,9 @@ function couponsAdminView() {
             <td>${c.uses}</td>
             <td><span class="badge ${status.kind}">${status.text}</span></td>
             <td class="right actions">
-              <button class="btn small" data-action="edit-coupon" data-id="${c.id}">Edit</button>
+              ${canEdit() ? `<button class="btn small" data-action="edit-coupon" data-id="${c.id}">Edit</button>` : ''}
               <button class="btn small" data-action="toggle-coupon" data-id="${c.id}">${c.active ? 'Turn off' : 'Turn on'}</button>
-              ${c.uses === 0 ? `<button class="btn small danger-ghost" data-action="delete-coupon" data-id="${c.id}">Delete</button>` : ''}
+              ${canEdit() && c.uses === 0 ? `<button class="btn small danger-ghost" data-action="delete-coupon" data-id="${c.id}">Delete</button>` : ''}
             </td>
           </tr>`;
         })
@@ -1117,7 +1546,7 @@ document.addEventListener('click', (event) => {
       }, 'Coupon deleted.');
     }
     case 'purchase':
-      return run(() => api('POST', '/api/subscription/purchase', { planId: plan, cycle, nodeId: nodeChoiceFor(plan), couponCode: state.coupon || undefined }).then(({ result }) => {
+      return run(() => api('POST', '/api/subscription/purchase', { planId: plan, cycle, nodeId: nodeChoiceFor(plan), eggId: eggChoiceFor(plan), couponCode: state.coupon || undefined }).then(({ result }) => {
         if (result.activated) toast('Plan activated. Your server is being created.', 'success');
       }), 'Invoice issued. Your server will be created once payment is received.');
     case 'change':
@@ -1132,6 +1561,20 @@ document.addEventListener('click', (event) => {
     }
     case 'resume':
       return run(() => api('POST', '/api/subscription/resume'), 'Plan kept.');
+    case 'twofactor-start':
+      return run(async () => {
+        state.twoFactorSetup = await api('POST', '/api/account/2fa/start');
+      }, '');
+    case 'codes-saved':
+      state.newRecoveryCodes = null;
+      return render();
+    case 'reset-2fa': {
+      const email = el.dataset.email;
+      if (!confirm(`Turn off two-factor sign-in for ${email}? They will sign in with their password alone until they turn it on again.`)) {
+        return undefined;
+      }
+      return run(() => api('POST', `/api/admin/users/${encodeURIComponent(el.dataset.id)}/reset-2fa`), `Two-factor sign-in turned off for ${email}.`);
+    }
     case 'reset-password': {
       const email = el.dataset.email;
       if (!confirm(`Reset the password for ${email}? Their current password stops working and they are signed out everywhere.`)) {
@@ -1152,6 +1595,27 @@ document.addEventListener('click', (event) => {
     case 'cancel-edit':
       state.editingPlanId = null;
       return render();
+    case 'admin-section':
+      state.adminSection = el.dataset.section;
+      history.replaceState(null, '', `#${state.adminSection}`);
+      return render();
+    case 'retry-provision':
+      return run(async () => {
+        const { result } = await api('POST', `/api/admin/subscriptions/${id}/retry`);
+        if (!result.ok) throw new Error(`Still failing: ${result.error}`);
+      }, 'Server created or restored.');
+    case 'backup-now':
+      return run(() => api('POST', '/api/admin/backups'), 'Backup made.');
+    case 'staff-role':
+      return run(() => api('PUT', `/api/admin/staff/${id}`, { role: el.dataset.role }), 'Role updated.');
+    case 'reset-startup':
+      return run(() => api('POST', '/api/subscription/startup/reset'), 'Startup command reset to the egg default.');
+    case 'add-egg-row':
+      el.closest('form').querySelector('[data-egg-list]').insertAdjacentHTML('beforeend', eggRowHtml(null));
+      return undefined;
+    case 'remove-egg-row':
+      el.closest('[data-egg-row]').remove();
+      return undefined;
     case 'delete-plan': {
       const p = state.plans.find((x) => x.id === id);
       if (!confirm(`Delete ${p?.name ?? id}? This cannot be undone. Plans that customers have used cannot be deleted.`)) return undefined;
@@ -1170,6 +1634,19 @@ document.addEventListener('change', (event) => {
     state.selectedNodeId = Number(event.target.value);
     render();
   }
+  // Choosing an egg in a plan's list updates that row's Docker images and startup command.
+  if (event.target.dataset.role === 'egg') {
+    const row = event.target.closest('[data-egg-row]');
+    const egg = state.eggs.find((e) => String(e.id) === event.target.value) ?? null;
+    const image = row.querySelector('[name="eggImage"]');
+    image.innerHTML = imageOptions(egg, null);
+    image.disabled = !egg;
+    row.querySelector('[name="eggStartup"]').value = egg?.startup ?? '';
+  }
+  // The customer's egg choice on a plan card, used when they buy.
+  if (event.target.dataset.role === 'egg-choice') {
+    state.eggChoice[event.target.dataset.plan] = Number(event.target.value);
+  }
 });
 
 document.addEventListener('submit', (event) => {
@@ -1180,10 +1657,32 @@ document.addEventListener('submit', (event) => {
 
   switch (form.dataset.form) {
     case 'login':
+      return signIn(data);
+
+    case 'login-code':
       return authenticate(
-        () => api('POST', '/api/auth/login', { email: data.email, password: data.password }),
+        () => api('POST', '/api/auth/login/verify', { challenge: state.challenge, code: data.code }),
         'Signed in.'
       );
+
+    case 'twofactor-enable':
+      return run(async () => {
+        const result = await api('POST', '/api/account/2fa/enable', { code: data.code });
+        state.newRecoveryCodes = result.recoveryCodes;
+        state.twoFactorSetup = null;
+      }, 'Two-factor sign-in is on.');
+
+    case 'twofactor-disable':
+      return run(async () => {
+        await api('POST', '/api/account/2fa/disable', { password: data.password, code: data.code });
+        state.newRecoveryCodes = null;
+      }, 'Two-factor sign-in is off.');
+
+    case 'twofactor-codes':
+      return run(async () => {
+        const result = await api('POST', '/api/account/2fa/recovery-codes', { password: data.password, code: data.code });
+        state.newRecoveryCodes = result.recoveryCodes;
+      }, 'New recovery codes created. The old ones no longer work.');
 
     case 'register':
       return authenticate(
@@ -1235,9 +1734,21 @@ document.addEventListener('submit', (event) => {
       }, editing ? 'Coupon saved.' : 'Coupon created.');
     }
 
+    case 'settings':
+      return run(
+        () => api('PUT', '/api/admin/settings', { require2faForStaff: form.elements.require2faForStaff.checked }),
+        'Settings saved.'
+      );
+    case 'staff':
+      return run(
+        () => api('POST', '/api/admin/staff', { name: data.name, email: data.email, password: data.password, role: data.role }),
+        'Staff account added.'
+      ).then(() => form.reset());
+    case 'switch-egg':
+      return run(() => api('POST', '/api/subscription/egg', { eggId: Number(data.eggId) }), 'Egg switched. Your server is updated.');
+
     case 'plan': {
       const payload = {
-        id: data.id,
         name: data.name,
         status: data.status,
         weeklyCents: data.weeklyPrice ? Math.round(Number(data.weeklyPrice) * 100) : null,
@@ -1246,9 +1757,16 @@ document.addEventListener('submit', (event) => {
         memoryMb: Number(data.memoryMb),
         diskMb: Number(data.diskMb),
         cpuPct: Number(data.cpuPct),
-        pteroEggId: Number(data.pteroEggId),
-        pteroDockerImage: data.pteroDockerImage,
-        pteroStartup: data.pteroStartup,
+        eggOptions: [...form.querySelectorAll('[data-egg-row]')].map((row) => {
+          const eggId = Number(row.querySelector('[name="eggId"]').value);
+          const egg = state.eggs.find((e) => e.id === eggId);
+          return {
+            eggId,
+            eggName: egg ? `${egg.nest} · ${egg.name}` : '',
+            dockerImage: row.querySelector('[name="eggImage"]').value,
+            startup: row.querySelector('[name="eggStartup"]').value,
+          };
+        }),
         sortOrder: Number(data.sortOrder || 0),
         ...placementFromChoice(data.placement),
         features: data.features,

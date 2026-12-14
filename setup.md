@@ -120,11 +120,13 @@ Open `https://your-domain/login.html` and sign in with `ADMIN_EMAIL` and `ADMIN_
 
 On the admin page, fill in the plan form:
 
-- **ID and name**: the ID is permanent (lowercase letters, digits and dashes), the name is shown to customers.
+- **Name**: shown to customers. The plan ID is made from it automatically and cannot be changed later.
 - **Status**: `active` to sell it. Frozen, Sold out and Not available keep it visible but block purchases.
 - **Prices**: in USD for weekly (optional, leave empty to not offer weekly), monthly and yearly.
 - **Memory, disk and CPU**: the limits the server is created with.
-- **Egg ID, Docker image and startup command**: copy them from the egg in the panel (Admin, then Nests, then the egg). The egg ID is the number in the egg's address.
+- **Egg**: pick it from the list. The list is read from your panel, so the panel's API key needs permission to read Nests. If the list is empty or shows an error, check the panel URL and key in the environment settings.
+- **Docker image**: pick one of the images the egg offers. It follows the egg you chose.
+- **Startup command**: filled in from the egg. Edit it only if this plan needs something different.
 - **Placement**:
   - *Customer can select*: the customer picks a location, or Random.
   - *Random*: the system picks any available location with room.
@@ -165,27 +167,108 @@ docker compose logs billing
 
 To turn the built-in schedule off, set `RENEWALS_ENABLED=false` in `.env` and run `docker compose up -d` again.
 
-## 10. Updating
+## 10. Updating to a new version
 
-After you change the code (or pull new commits):
+Back up first (section 11), then:
 
 ```bash
+cd /opt/Reviactyl-billing-panel      # the folder you cloned into
 git pull
 docker compose up -d --build
+docker compose logs --tail=50
+curl http://127.0.0.1:3000/api/health   # should print {"ok":true}
 ```
 
-Your data is in the `billing-data` volume and survives rebuilds. Existing databases are upgraded automatically at start-up.
+- `up -d --build` rebuilds the image and restarts the app with the new code. The app keeps running during the build until the restart, so expect a few seconds of downtime.
+- Your data is in the `billing-data` volume and survives rebuilds. Existing databases are upgraded automatically at start-up, so there is nothing to migrate by hand.
+- Your `.env` is not touched by `git pull`. If a new version needs a new setting, the release notes will say so; add it to `.env` and run `docker compose up -d` again.
+- Something wrong after the update? Go back to the previous version and restore the backup:
+
+  ```bash
+  git log --oneline -5                 # find the commit you were on before
+  git checkout <that-commit>
+  docker compose up -d --build
+  ```
+
+  If the data itself is damaged, restore the backup from section 11 (see "Restoring a backup" below).
 
 ## 11. Backing up
 
-Your customers, invoices and subscriptions live in one database file inside the volume. Back it up regularly. The volume is named `<folder>_billing-data`, so with the folder called `reviactyl-billing` it is `reviactyl-billing_billing-data`:
+Your customers, invoices and subscriptions live in one database file inside the `billing-data` volume. Back it up before every update and regularly otherwise. Docker names the volume after the folder, so check the exact name first:
 
 ```bash
-docker run --rm -v reviactyl-billing_billing-data:/data -v "$PWD":/backup alpine \
+docker volume ls | grep billing-data      # for example reviactyl-billing-panel_billing-data
+```
+
+Then, with that name in place of `reviactyl-billing-panel_billing-data`:
+
+```bash
+docker run --rm -v reviactyl-billing-panel_billing-data:/data -v "$PWD":/backup alpine \
   tar czf /backup/billing-$(date +%F).tgz -C /data .
 ```
 
-Store the archive somewhere other than the server.
+Store the archive somewhere other than the server. The archive also contains `secret.key`, which is what unlocks the two-factor secrets, so store it as carefully as the database.
+
+The app also makes its own copies every 24 hours in the `backups` folder inside the volume (the newest 14 are kept). Those are useful for undoing a mistake on the same server, but they are not a replacement for an archive stored elsewhere. In the admin area, **Settings** shows when the last copy was made, and **Back up now** makes one immediately.
+
+## 12. Running it again, stopping and logs
+
+The container restarts by itself after a reboot, unless you stopped it yourself. Commands, run from the folder that has `docker-compose.yml`:
+
+| You want to                         | Run                                  |
+| ----------------------------------- | ------------------------------------ |
+| Start it (or start it again)        | `docker compose up -d`               |
+| Stop it, keep all data              | `docker compose stop`                |
+| Restart it (after changing `.env`)  | `docker compose up -d`               |
+| Stop and remove the container, keep data | `docker compose down`           |
+| See what it is doing                | `docker compose logs -f`             |
+| Check that it answers               | `curl http://127.0.0.1:3000/api/health` |
+| See whether it is running           | `docker compose ps`                  |
+
+After you change `.env`, run `docker compose up -d` again so the container picks up the new values. A plain restart (`docker compose restart`) does not reload `.env`.
+
+## 13. Restoring a backup
+
+Stop the app first, restore the archive into the volume, then start it again. This replaces the current database, so take a fresh backup first if you might need it:
+
+```bash
+docker compose stop
+docker run --rm -v reviactyl-billing-panel_billing-data:/data -v "$PWD":/backup alpine \
+  sh -c "rm -rf /data/* && tar xzf /backup/billing-2026-12-01.tgz -C /data"
+docker compose up -d
+```
+
+Use the name of your own archive in place of `billing-2026-12-01.tgz`.
+
+To restore one of the app's own copies instead, stop the app, copy the chosen file from `backups` over `billing.db` in the volume (for example with `docker run` as above, using `cp /data/backups/billing-20261212-213000.db /data/billing.db`), delete any `billing.db-wal` and `billing.db-shm` files beside it, and start the app again.
+
+## 14. Removing it
+
+Do this only if you no longer want the billing panel. Keep a backup if anything in it matters, because the steps below delete customers, invoices and subscriptions.
+
+1. Stop the app and remove its container. Your data is kept:
+
+   ```bash
+   cd /opt/Reviactyl-billing-panel
+   docker compose down
+   ```
+
+2. To delete the data as well, remove the volume. **This cannot be undone:**
+
+   ```bash
+   docker compose down -v
+   ```
+
+3. Remove the image and the folder:
+
+   ```bash
+   docker image rm reviactyl-billing-panel-billing 2>/dev/null
+   cd /opt && sudo rm -rf Reviactyl-billing-panel
+   ```
+
+4. If you set up nginx for it, remove the site file (for example `/etc/nginx/sites-enabled/billing.mail4fun.fun` and its copy in `sites-available`), then run `sudo nginx -t && sudo systemctl reload nginx`. Remove the certificate with `sudo certbot delete --cert-name billing.mail4fun.fun` if you no longer need it.
+
+The Pterodactyl servers that were created for customers are not touched by any of these steps. Remove them in the panel if you want them gone too.
 
 ## Running without Docker
 
@@ -216,3 +299,23 @@ Run it under systemd or another process manager so it restarts after a reboot. K
 - **"Too many attempts".** Sign-in, sign-up and coupon codes are rate limited per address and per account. Wait for the time shown, or restart the app to clear the limits.
 - **A customer forgot their password.** Reset it from the Customers list on the admin page and pass the new password on.
 - **An invoice is not being paid.** Customers pay only from their balance. Check that they entered a top-up code of at least the invoice amount, and that it has not expired or been used up.
+
+## Optional: email
+
+Add these to your environment (for example in `.env`) to email customers about invoices, top-ups and suspensions:
+
+- `SMTP_HOST`, `SMTP_PORT` (587 is typical), `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`
+- `SMTP_SECURE=true` only if the server uses implicit TLS (port 465). Otherwise leave it unset and the connection upgrades with STARTTLS when offered.
+
+Without `SMTP_HOST` the billing panel works the same, just without email.
+
+## Two-factor sign-in
+
+Every account can turn on two-factor sign-in itself, under **Two-factor sign-in** on its billing page, using an authenticator app. Save the recovery codes it shows, because they are shown only once. If someone loses their phone and their recovery codes, open **Customers** on the admin page and click **Reset 2FA**. Their password stays the same.
+
+Admins can require it for admin and support accounts under **Settings** in the admin area. Turn it on for your own account first, then for the rest; otherwise the admin area locks until the account sets it up.
+
+## Staff accounts
+
+Under Staff on the admin page, add a **support** account for someone who should look but not change anything, or an **admin** for someone who should have full access. Give them a temporary password and ask them to keep it private.
+

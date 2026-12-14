@@ -4,11 +4,19 @@
 import { randomInt } from 'node:crypto';
 import * as billing from './billing.js';
 import * as auth from './auth.js';
+import { audit } from './audit.js';
+import { serverSuspendedText, serverDeletedText, invoiceIssuedText, invoiceReminderText } from './notify.js';
+import { PterodactylError } from './pterodactyl.js';
 import { BillingError, userRowById } from './billing.js';
 
 // ---------------------------------------------------------------------------
 // Nodes (locations) from the panel
 // ---------------------------------------------------------------------------
+
+/** Eggs the admin can choose for a plan, with their Docker images and default startup command. */
+export async function listEggs(ptero) {
+  return ptero.listEggs();
+}
 
 /** Free capacity on a node, or null when the panel does not check overallocation (-1). */
 function freeOf(total, overallocate, allocated) {
@@ -92,10 +100,17 @@ export async function syncSubscription(db, ptero, subscriptionId) {
       const owner = await ensurePanelUser(db, ptero, user);
       const ports = await ptero.listFreeAllocations(sub.node_id);
       if (ports.length === 0) throw new Error(`Location ${sub.node_id} has no free ports`);
+      // The egg the customer chose at purchase; older subscriptions use the plan's default egg.
+      const build = {
+        eggId: sub.ptero_egg_id ?? sub.plan.ptero_egg_id,
+        dockerImage: sub.ptero_docker_image ?? sub.plan.ptero_docker_image,
+        startup: sub.ptero_startup ?? sub.plan.ptero_startup,
+      };
       const server = await ptero.createServer({
         name: `${sub.plan.name} · ${user.email}`.slice(0, 100),
         ownerId: owner,
         plan: sub.plan,
+        build,
         allocationId: ports[0].id,
       });
       billing.setServerState(db, subscriptionId, {
@@ -120,6 +135,13 @@ async function applyPlanToServer(db, ptero, subscriptionId) {
   if (!sub || sub.ptero_server_id == null) return { ok: true, skipped: true };
   try {
     await ptero.applyLimits(sub.ptero_server_id, sub.plan);
+    // The new plan may not offer the egg the server uses: switch to its first egg.
+    const options = JSON.parse(sub.plan.egg_options || '[]');
+    const current = sub.ptero_egg_id ?? sub.plan.ptero_egg_id;
+    if (options.length > 0 && !options.some((o) => o.eggId === current)) {
+      await ptero.updateStartup(sub.ptero_server_id, options[0]);
+      billing.setSubscriptionEgg(db, subscriptionId, options[0]);
+    }
     billing.setServerState(db, subscriptionId, { error: null });
     return { ok: true };
   } catch (err) {
@@ -128,11 +150,11 @@ async function applyPlanToServer(db, ptero, subscriptionId) {
   }
 }
 
-async function suspendServer(db, ptero, subscriptionId, serverId) {
+async function suspendServer(db, ptero, subscriptionId, serverId, now = Date.now()) {
   if (serverId == null) return { ok: true, skipped: true };
   try {
     await ptero.suspend(serverId);
-    billing.setServerState(db, subscriptionId, { suspended: true, error: null });
+    billing.setServerState(db, subscriptionId, { suspended: true, error: null }, now);
     return { ok: true };
   } catch (err) {
     billing.setServerState(db, subscriptionId, { error: err.message });
@@ -221,21 +243,105 @@ export function resetCustomerPassword(db, actor, userId) {
   billing.requireAdmin(actor);
   const user = userRowById(db, userId);
   if (!user) throw new BillingError(404, 'No such customer');
+  audit(db, actor, 'customer.password_reset', user.email);
 
   const temporaryPassword = auth.generateTemporaryPassword();
   auth.setPassword(db, user.id, temporaryPassword);
   return { email: user.email, temporaryPassword };
 }
 
+/** The customer's active subscription and the egg options of its plan. Refuses when there is no active plan. */
+function activeSubscriptionFor(db, userId) {
+  const id = billing.subscriptionIdFor(db, userId);
+  const sub = id == null ? null : billing.subscriptionById(db, id);
+  if (!sub || sub.status !== 'active') throw new BillingError(409, 'Your plan must be active to change its server');
+  return sub;
+}
+
+/** Customer: switches the server to another egg offered on the current plan. Applied at once, no charge. */
+export async function switchEgg(db, ptero, userId, eggId) {
+  const sub = activeSubscriptionFor(db, userId);
+  const option = JSON.parse(sub.plan.egg_options || '[]').find((o) => o.eggId === eggId);
+  if (!option) throw new BillingError(400, 'That egg is not offered on this plan');
+  // The panel changes first; the record only follows a successful change.
+  if (sub.ptero_server_id != null) await ptero.updateStartup(sub.ptero_server_id, option);
+  billing.setSubscriptionEgg(db, sub.id, option);
+  return option;
+}
+
+/** Customer: puts the server's startup command back to the default of its egg on the panel. */
+export async function resetStartup(db, ptero, userId) {
+  const sub = activeSubscriptionFor(db, userId);
+  if (sub.ptero_server_id == null) throw new BillingError(409, 'Your server is not created yet');
+  const eggId = sub.ptero_egg_id ?? sub.plan.ptero_egg_id;
+  const egg = (await ptero.listEggs()).find((e) => e.id === eggId);
+  if (!egg) throw new BillingError(409, 'The egg for your server is no longer on the panel');
+  const current = {
+    eggId,
+    dockerImage: sub.ptero_docker_image ?? sub.plan.ptero_docker_image,
+    startup: egg.startup,
+  };
+  await ptero.updateStartup(sub.ptero_server_id, current);
+  billing.setSubscriptionEgg(db, sub.id, current);
+  return current;
+}
+
+/** Admin: tries again to create or unsuspend a customer's server after a panel error. */
+export async function retryProvisioning(db, ptero, actor, subscriptionId) {
+  billing.requireAdmin(actor);
+  const sub = billing.subscriptionById(db, subscriptionId);
+  if (!sub) throw new BillingError(404, 'No such subscription');
+  audit(db, actor, 'subscription.retry', sub.user_id);
+  return syncSubscription(db, ptero, subscriptionId);
+}
+
 /** Runs the renewal job: advances billing, then makes the panel match. */
-export async function runRenewals(db, ptero, now = Date.now()) {
+/**
+ * Deletes servers that have been suspended for longer than their data is kept. Returns how many.
+ * A server already gone from the panel counts as deleted.
+ */
+export async function deleteExpiredServers(db, ptero, now = Date.now(), notify = () => {}) {
+  const due = billing.suspendedServersDueForDeletion(db, now - billing.SUSPENDED_DATA_MS);
+  let deleted = 0;
+  for (const row of due) {
+    try {
+      try {
+        await ptero.deleteServer(row.ptero_server_id);
+      } catch (err) {
+        if (!(err instanceof PterodactylError && err.status === 404)) throw err;
+      }
+      billing.setServerDeleted(db, row.id);
+      notify(row.user_id, ...Object.values(serverDeletedText()));
+      deleted++;
+    } catch (err) {
+      billing.setServerState(db, row.id, { error: err.message });
+    }
+  }
+  return deleted;
+}
+
+export async function runRenewals(db, ptero, now = Date.now(), notify = () => {}) {
   const { summary, actions } = billing.processRenewals(db, now);
   for (const action of actions) {
-    if (action.type === 'suspend') await suspendServer(db, ptero, action.subscriptionId, action.serverId);
+    if (action.type === 'suspend') {
+      const sub = billing.subscriptionById(db, action.subscriptionId);
+      await suspendServer(db, ptero, action.subscriptionId, action.serverId, now);
+      if (sub) notify(sub.user_id, ...Object.values(serverSuspendedText()));
+    }
     if (action.type === 'apply-plan') await applyPlanToServer(db, ptero, action.subscriptionId);
+    if (action.type === 'invoice-issued') {
+      const text = invoiceIssuedText(db, action.invoiceId);
+      if (text) notify(action.userId, text.subject, text.text);
+    }
+  }
+  for (const invoice of billing.invoicesDueSoon(db, now)) {
+    const text = invoiceReminderText(db, invoice.id);
+    if (text) notify(invoice.user_id, text.subject, text.text);
+    billing.markReminded(db, invoice.id, now);
   }
   for (const id of billing.subscriptionsNeedingSync(db)) {
     await syncSubscription(db, ptero, id);
   }
+  summary.deleted = await deleteExpiredServers(db, ptero, now, notify);
   return summary;
 }
