@@ -30,6 +30,30 @@ import {
 } from './security.js';
 
 const PUBLIC_DIR = resolve(fileURLToPath(new URL('../public/', import.meta.url)));
+// Pages served without the .html extension: /account is account.html.
+const CLEAN_PAGES = new Set(['index', 'plans', 'login', 'account', 'admin']);
+
+/** Remembers the result of a slow load for `ttlMs`. Callers that arrive while it loads share that one load. */
+function cachedLoader(load, ttlMs) {
+  let value;
+  let loadedAt = 0;
+  let pending = null;
+  return () => {
+    if (value !== undefined && Date.now() - loadedAt < ttlMs) return Promise.resolve(value);
+    if (!pending) {
+      pending = load()
+        .then((result) => {
+          value = result;
+          loadedAt = Date.now();
+          return result;
+        })
+        .finally(() => {
+          pending = null;
+        });
+    }
+    return pending;
+  };
+}
 const MAX_BODY_BYTES = 64 * 1024;
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -435,7 +459,8 @@ export function createApp({
   }), { admin: true, staffRead: true });
 
   // Panel eggs, so the plan form can offer a choice instead of asking for numbers and image names.
-  add('GET', '/api/admin/eggs', async () => ({ body: { eggs: await service.listEggs(ptero) } }), { admin: true, staffRead: true });
+  const eggsCached = cachedLoader(() => service.listEggs(ptero), 5 * 60 * 1000);
+  add('GET', '/api/admin/eggs', async () => ({ body: { eggs: await eggsCached() } }), { admin: true, staffRead: true });
 
   // --- Overview, staff and audit trail ---------------------------------
   add('GET', '/api/admin/report', async ({ user }) => ({ body: { report: billing.adminReport(db, user) } }), {
@@ -560,7 +585,14 @@ export function createApp({
     send(res, result.status ?? 200, result.body, headers);
   }
 
-  async function serveStatic(pathname, res) {
+  async function serveStatic(pathname, res, search = '') {
+    // The old addresses (/account.html) move to the clean ones (/account), keeping any query string.
+    if (pathname.endsWith('.html') && CLEAN_PAGES.has(pathname.slice(1, -5))) {
+      const bare = pathname.slice(1, -5);
+      res.writeHead(301, { ...securityHeaders({ secure: secureCookies }), Location: (bare === 'index' ? '/' : `/${bare}`) + search });
+      res.end();
+      return;
+    }
     let relative;
     try {
       relative = pathname === '/' ? 'index.html' : decodeURIComponent(pathname.slice(1));
@@ -568,6 +600,7 @@ export function createApp({
       throw new BillingError(404, 'Not found');
     }
     if (relative.includes('\0')) throw new BillingError(404, 'Not found');
+    if (CLEAN_PAGES.has(relative)) relative += '.html';
     const file = resolve(PUBLIC_DIR, relative);
     if (!file.startsWith(PUBLIC_DIR + sep)) throw new BillingError(404, 'Not found');
     try {
@@ -588,7 +621,7 @@ export function createApp({
     const headers = securityHeaders({ secure: secureCookies });
     try {
       if (url.pathname.startsWith('/api/')) await handleApi(req, res, url);
-      else await serveStatic(url.pathname, res);
+      else await serveStatic(url.pathname, res, url.search);
     } catch (err) {
       if (err instanceof PterodactylError) {
         // The panel's own wording stays in the server log; customers get a plain message.

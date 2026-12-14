@@ -110,7 +110,7 @@ async function load() {
 
 /** The sign-in page that returns to this page afterwards. */
 function loginUrl() {
-  return `login.html?next=${encodeURIComponent(PAGE === 'admin' ? 'admin.html' : 'account.html')}`;
+  return `login?next=${encodeURIComponent(PAGE === 'admin' ? 'admin' : 'account')}`;
 }
 
 /** Account and admin pages: they need a signed-in account of the right kind. */
@@ -122,8 +122,7 @@ async function loadPanel() {
       api('GET', '/api/subscription'),
       api('GET', '/api/invoices'),
     ]);
-    if (PAGE === 'admin' && !isStaff(me.user)) return goTo('account.html');
-    if (PAGE === 'account' && isStaff(me.user)) return goTo('admin.html');
+    if (PAGE === 'admin' && !isStaff(me.user)) return goTo('account');
     Object.assign(state, {
       view: 'dashboard',
       signedIn: true,
@@ -135,23 +134,32 @@ async function loadPanel() {
     // A large panel can take a while to list its locations, so the page does not wait for them.
     state.nodesLoading = true;
     loadNodes();
-    if (isStaff(state.user) && !state.user.twoFactorRequired) {
+    // Admin data is requested together, so the admin page fills in one round trip instead of eight.
+    if (PAGE === 'admin' && isStaff(state.user) && !state.user.twoFactorRequired) {
       const fromHash = location.hash.slice(1);
       if (ADMIN_SECTIONS.some(([key]) => key === fromHash)) state.adminSection = fromHash;
-      state.report = (await api('GET', '/api/admin/report')).report;
-      state.audit = (await api('GET', '/api/admin/audit')).entries;
-      state.staffList = (await api('GET', '/api/admin/staff')).staff;
-      state.adminInvoices = (await api('GET', '/api/admin/invoices')).invoices;
-      state.adminCoupons = (await api('GET', '/api/admin/coupons')).coupons;
-      state.customers = (await api('GET', '/api/admin/customers')).customers;
-      state.settings = await api('GET', '/api/admin/settings');
-      try {
-        state.eggs = (await api('GET', '/api/admin/eggs')).eggs;
-        state.eggsError = null;
-      } catch (err) {
-        state.eggs = [];
-        state.eggsError = err.message;
-      }
+      const [report, audit, staff, adminInvoices, coupons, customers, settings, eggs] = await Promise.all([
+        api('GET', '/api/admin/report'),
+        api('GET', '/api/admin/audit'),
+        api('GET', '/api/admin/staff'),
+        api('GET', '/api/admin/invoices'),
+        api('GET', '/api/admin/coupons'),
+        api('GET', '/api/admin/customers'),
+        api('GET', '/api/admin/settings'),
+        api('GET', '/api/admin/eggs').then(
+          (r) => ({ eggs: r.eggs, error: null }),
+          (err) => ({ eggs: [], error: err.message })
+        ),
+      ]);
+      state.report = report.report;
+      state.audit = audit.entries;
+      state.staffList = staff.staff;
+      state.adminInvoices = adminInvoices.invoices;
+      state.adminCoupons = coupons.coupons;
+      state.customers = customers.customers;
+      state.settings = settings;
+      state.eggs = eggs.eggs;
+      state.eggsError = eggs.error;
     }
     if (state.subscription) state.cycle = state.subscription.cycle;
   } catch (err) {
@@ -196,8 +204,9 @@ async function loadLogin() {
 async function enterPanel() {
   const { user } = await api('GET', '/api/me');
   const next = new URLSearchParams(location.search).get('next');
-  const safe = next && /^[a-z-]+\.html$/.test(next) ? next : null;
-  goTo(safe ?? (isStaff(user) ? 'admin.html' : 'account.html'));
+  const target = next ? next.replace(/\.html$/, '') : null;
+  const safe = target && ['account', 'admin', 'plans'].includes(target) ? target : null;
+  goTo(safe ?? (isStaff(user) ? 'admin' : 'account'));
 }
 
 /** First sign-in step: the password. Moves to the code step when two-factor sign-in is on. */
@@ -246,7 +255,7 @@ async function checkSignedIn() {
 function signOut(callServer = true) {
   if (callServer) api('POST', '/api/auth/logout').catch(() => {});
   state.signedIn = false;
-  if (PAGE === 'account' || PAGE === 'admin') return goTo('index.html');
+  if (PAGE === 'account' || PAGE === 'admin') return goTo('/');
   Object.assign(state, { user: null, subscription: null, invoices: [], plans: [], editingPlanId: null, view: 'login' });
   render();
 }
@@ -326,15 +335,15 @@ function registerView() {
 /** Top navigation for the public pages. */
 function siteNav(active) {
   const account = state.signedIn
-    ? '<a class="btn small ghost" href="account.html">My billing</a>'
-    : '<a class="btn small primary" href="login.html">Sign in</a>';
+    ? '<a class="btn small ghost" href="account">My billing</a>'
+    : '<a class="btn small primary" href="login">Sign in</a>';
   return `
     <nav class="site-nav">
       <div class="site-nav-inner">
-        <a class="logo" href="index.html"><span class="logo-mark">R</span>Reviactyl</a>
+        <a class="logo" href="/"><span class="logo-mark">R</span>Reviactyl</a>
         <div class="site-links">
-          <a href="plans.html" class="${active === 'plans' ? 'active' : ''}">Plans</a>
-          <a href="index.html#how" class="hide-mobile ${active === 'home' ? 'active' : ''}">How it works</a>
+          <a href="plans" class="${active === 'plans' ? 'active' : ''}">Plans</a>
+          <a href="/#how" class="hide-mobile ${active === 'home' ? 'active' : ''}">How it works</a>
           ${account}
         </div>
       </div>
@@ -346,15 +355,15 @@ const SITE_FOOTER = '<footer class="site-footer">Reviactyl billing · Game serve
 /** Front page: what the service is, how it works, and where to start. */
 function infoView() {
   const start = state.signedIn
-    ? '<a class="btn primary large" href="account.html">Go to my billing</a>'
-    : '<a class="btn primary large" href="login.html?next=account.html">Create an account</a>';
+    ? '<a class="btn primary large" href="account">Go to my billing</a>'
+    : '<a class="btn primary large" href="login?next=account">Create an account</a>';
   return `
     ${siteNav('home')}
     <header class="hero">
       <span class="eyebrow">Game server hosting · billed simply</span>
       <h1>Your game server,<br><span class="accent">billed without the fuss</span></h1>
       <p class="hero-lead">Pick a plan and pay. Your server is created on the panel automatically with the plan's memory, disk and CPU, and renews on its own.</p>
-      <div class="hero-actions">${start}<a class="btn large" href="plans.html">See plans</a></div>
+      <div class="hero-actions">${start}<a class="btn large" href="plans">See plans</a></div>
       <div class="hero-points">
         <span>Weekly, monthly or yearly billing</span>
         <span>Automatic renewals</span>
@@ -433,8 +442,8 @@ function plansPageView() {
         ? `<span class="badge ${STATUS_BADGE[plan.status] ?? 'muted'}">${esc(plan.statusText)}</span>`
         : '';
       const buy = signedIn
-        ? `<a class="btn primary block" href="account.html">Buy in my account</a>`
-        : `<a class="btn primary block" href="login.html?next=account.html">Sign in to buy</a>`;
+        ? `<a class="btn primary block" href="account">Buy in my account</a>`
+        : `<a class="btn primary block" href="login?next=account">Sign in to buy</a>`;
       return `
         <article class="plan ${plan.purchasable ? '' : 'on-hold'}">
           <div class="plan-head"><h3>${esc(plan.name)}</h3>${badge}</div>
@@ -498,7 +507,7 @@ function adminNavItems() {
 }
 
 function dashboardView() {
-  const admin = isStaff(state.user);
+  const admin = PAGE === 'admin' && isStaff(state.user);
   const gated = admin && (state.user.twoFactorRequired || state.newRecoveryCodes);
   const hour = new Date().getHours();
   const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
@@ -511,15 +520,16 @@ function dashboardView() {
     : `<div class="side-title">My billing</div>
        <nav class="side-nav" aria-label="Account">
          <a href="#top">Overview</a>
-         <a href="plans.html">Plans</a>
+         <a href="plans">Plans</a>
          <a href="#invoices">Invoices</a>
          <a href="#security">Security</a>
+         ${isStaff(state.user) ? '<a href="admin">Administration</a>' : ''}
        </nav>`;
 
   return `
     <div class="shell">
       <aside class="sidebar">
-        <a class="brand" href="${admin ? 'admin.html' : 'account.html'}">Reviactyl</a>
+        <a class="brand" href="${admin ? 'admin' : 'account'}">Reviactyl</a>
         ${nav}
         <div class="side-foot">
           <span class="who">${esc(state.user.email)}${admin ? (state.user.isAdmin ? ' · admin' : ' · support') : ''}</span>
@@ -533,7 +543,7 @@ function dashboardView() {
             <h1>${admin ? 'Administration' : `${greeting}, ${name}`}</h1>
           </div>
           <div class="topbar-right">
-            ${admin ? '<a class="btn ghost" href="plans.html">Public plans</a>' : '<a class="btn primary" href="plans.html">Order new product</a>'}
+            ${admin ? '<a class="btn ghost" href="plans">Public plans</a>' : '<a class="btn primary" href="plans">Order new product</a>'}
           </div>
         </header>
         <main class="content-body">
@@ -870,7 +880,7 @@ function invoicesView() {
     </div>`;
 }
 
-/** The admin area is split into sections, each with its own address (admin.html#plans and so on). */
+/** The admin area is split into sections, each with its own address (admin#plans and so on). */
 const ADMIN_SECTIONS = [
   ['overview', 'Overview'],
   ['plans', 'Plans & pricing'],
